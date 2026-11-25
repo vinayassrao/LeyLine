@@ -1,0 +1,16 @@
+# Dependencies & build artifacts
+node_modules/
+dist/
+target/
+src-tauri/target/
+
+# Environment & local state
+.env
+.env.local
+*.log
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

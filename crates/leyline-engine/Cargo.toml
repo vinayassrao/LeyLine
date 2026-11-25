@@ -1,0 +1,15 @@
+[package]
+name = "leyline-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+leyline-shared = { path = "../leyline-shared" }
+sysinfo = "0.33"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+] }

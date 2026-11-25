@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/leyline-shared",
+    "crates/leyline-engine",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
