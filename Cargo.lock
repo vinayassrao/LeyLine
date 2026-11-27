@@ -1811,6 +1811,8 @@ name = "leyline-engine"
 version = "0.1.0"
 dependencies = [
  "leyline-shared",
+ "serde",
+ "serde_json",
  "sysinfo",
  "windows-sys 0.59.0",
 ]

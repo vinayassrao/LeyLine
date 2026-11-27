@@ -1,5 +1,5 @@
-use std::time::{SystemTime, UNIX_EPOCH};
-
+use crate::current_unix_ms;
+use crate::traits::ProcessScanner;
 use leyline_shared::{GameEdition, GameProcessInfo, RadarSnapshot};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
@@ -64,6 +64,12 @@ impl ProcessRadar {
     }
 }
 
+impl ProcessScanner for ProcessRadar {
+    fn scan(&mut self) -> RadarSnapshot {
+        ProcessRadar::scan(self)
+    }
+}
+
 /// Matches a process name against known Genshin Impact client executables.
 pub fn match_genshin_edition(process_name: &str) -> Option<GameEdition> {
     let normalized = process_name.trim().to_ascii_lowercase();
@@ -120,13 +126,6 @@ pub fn build_snapshot(
         engine_version: env!("CARGO_PKG_VERSION").to_string(),
         is_elevated,
     }
-}
-
-fn current_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 /// Returns `true` when the current process runs with Administrator privileges on Windows.
@@ -198,10 +197,7 @@ mod tests {
 
     #[test]
     fn builds_snapshot_when_idle_with_launcher() {
-        let raw = vec![
-            entry(101, "explorer.exe", 90),
-            entry(202, "HYP.exe", 180),
-        ];
+        let raw = vec![entry(101, "explorer.exe", 90), entry(202, "HYP.exe", 180)];
 
         let snap = build_snapshot(&raw, 1_700_000_000_000, false);
         assert!(!snap.detected);

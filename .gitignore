@@ -9,6 +9,9 @@ src-tauri/target/
 .env.local
 *.log
 
+# Local personal code guides (never pushed to git)
+LOCAL_*.md
+
 # OS / IDE
 .DS_Store
 Thumbs.db

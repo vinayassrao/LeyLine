@@ -29,7 +29,7 @@ pub struct GameProcessInfo {
     pub memory_mb: f64,
 }
 
-/// Complete Day 1 radar snapshot pushed to the UI and system tray.
+/// Process radar snapshot pushed to the UI and system tray.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct RadarSnapshot {
@@ -40,4 +40,109 @@ pub struct RadarSnapshot {
     pub scanned_at_unix_ms: u64,
     pub engine_version: String,
     pub is_elevated: bool,
+}
+
+/// Network transport protocol for a discovered socket or flow.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportProtocol {
+    Udp,
+    Tcp,
+}
+
+/// Known Genshin Impact regional server clusters.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum GenshinRegion {
+    Asia,
+    America,
+    Europe,
+    TwHkMo,
+    China,
+    Unknown,
+}
+
+impl GenshinRegion {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Asia => "Asia",
+            Self::America => "America",
+            Self::Europe => "Europe",
+            Self::TwHkMo => "TW/HK/MO",
+            Self::China => "CN",
+            Self::Unknown => "Unknown",
+        }
+    }
+}
+
+/// Functional role inferred for a remote endpoint contacted by Genshin Impact.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum EndpointRole {
+    GameplayKcp,
+    DispatchOrGate,
+    CdnOrAssets,
+    Telemetry,
+    Unknown,
+}
+
+/// Availability status of real-time Windows ETW UDP flow capture.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureModeStatus {
+    Active,
+    ElevationRequired,
+    Unavailable,
+}
+
+/// Detailed status for the ETW UDP capture subsystem.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UdpCaptureStatus {
+    pub mode: CaptureModeStatus,
+    pub detail: String,
+}
+
+/// Geographic, cloud datacenter, and ASN metadata for a remote server IP.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GeoMetadata {
+    pub region: GenshinRegion,
+    pub country_code: Option<String>,
+    pub city: Option<String>,
+    pub datacenter: Option<String>,
+    pub asn: Option<String>,
+    pub isp: Option<String>,
+    pub source: String,
+}
+
+/// Enriched UDP flow or TCP socket owned by the active Genshin Impact process.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredEndpoint {
+    pub protocol: TransportProtocol,
+    pub role: EndpointRole,
+    pub local_addr: String,
+    pub local_port: u16,
+    pub remote_addr: String,
+    pub remote_port: u16,
+    pub state: String,
+    pub packets_tx: u64,
+    pub packets_rx: u64,
+    pub bytes_tx: u64,
+    pub bytes_rx: u64,
+    pub last_seen_unix_ms: u64,
+    pub geo: GeoMetadata,
+}
+
+/// Complete Day 2 snapshot combining process radar with active server discovery.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerLocatorSnapshot {
+    pub radar: RadarSnapshot,
+    pub active_game_server: Option<DiscoveredEndpoint>,
+    pub udp_flows: Vec<DiscoveredEndpoint>,
+    pub tcp_connections: Vec<DiscoveredEndpoint>,
+    pub udp_capture: UdpCaptureStatus,
+    pub resolved_at_unix_ms: u64,
 }

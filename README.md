@@ -22,8 +22,8 @@ pnpm tauri dev
 
 ## 8-Day Feature Roadmap
 - **Day 1:** Workspace scaffold, Genshin process radar (`GenshinImpact.exe` / `YuanShen.exe`), live dashboard & system tray
-- **Day 2:** Live game server locator (`iphlpapi.dll` UDP/TCP socket inspection + region/ASN mapping)
-- **Day 3:** Real-time RTT, jitter, packet loss & hop-by-hop traceroute diagnostics
+- **Day 2:** Live game server locator (Windows ETW UDP flow capture + `GetExtendedTcpTable` + region/ASN mapping)
+- **Day 3:** Real-time RTT, jitter, packet loss, hop-by-hop traceroute diagnostics & **Server Health Status** indicator (Green / Yellow / Red)
 - **Day 4:** Local Windows QoS / DSCP priority & HoYoverse dispatch DNS benchmarking
 - **Day 5:** Wintun Layer-3 virtual adapter & `/32` destination-IP split-tunneling
 - **Day 6:** Rust Linux VPS relay server & encrypted UDP tunnel

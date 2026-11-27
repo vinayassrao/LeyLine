@@ -1,32 +1,30 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use leyline_engine::ProcessRadar;
-use leyline_shared::RadarSnapshot;
+use leyline_engine::ServerLocator;
+use leyline_shared::ServerLocatorSnapshot;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, State, WindowEvent,
 };
 
-const RADAR_EVENT: &str = "leyline://radar-snapshot";
+const LOCATOR_EVENT: &str = "leyline://locator-snapshot";
 
 struct AppState {
-    radar: Arc<Mutex<ProcessRadar>>,
-    latest_snapshot: Arc<Mutex<RadarSnapshot>>,
+    locator: Arc<Mutex<ServerLocator>>,
+}
+
+fn poll_locator(locator: &Mutex<ServerLocator>) -> Result<ServerLocatorSnapshot, String> {
+    let mut guard = locator
+        .lock()
+        .map_err(|_| "Failed to acquire server locator lock".to_string())?;
+    Ok(guard.locate())
 }
 
 #[tauri::command]
-fn get_radar_snapshot(state: State<'_, AppState>) -> Result<RadarSnapshot, String> {
-    let mut radar = state
-        .radar
-        .lock()
-        .map_err(|_| "Failed to acquire process radar lock".to_string())?;
-    let snapshot = radar.scan();
-    if let Ok(mut latest) = state.latest_snapshot.lock() {
-        *latest = snapshot.clone();
-    }
-    Ok(snapshot)
+fn get_locator_snapshot(state: State<'_, AppState>) -> Result<ServerLocatorSnapshot, String> {
+    poll_locator(&state.locator)
 }
 
 #[tauri::command]
@@ -80,65 +78,52 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-fn spawn_radar_loop(
-    app: AppHandle,
-    radar: Arc<Mutex<ProcessRadar>>,
-    latest_snapshot: Arc<Mutex<RadarSnapshot>>,
-) {
+fn format_tray_tooltip(snapshot: &ServerLocatorSnapshot) -> String {
+    if let Some(ref server) = snapshot.active_game_server {
+        let region = server.geo.region.short_label();
+        let city = server.geo.city.as_deref().unwrap_or("Locating");
+        return format!(
+            "Leyline — {} ({}) · {}:{}",
+            region, city, server.remote_addr, server.remote_port
+        );
+    }
+
+    if let Some(ref proc_info) = snapshot.radar.primary {
+        return format!(
+            "Leyline — {} (PID {}) · Locating game server",
+            proc_info.process_name, proc_info.pid
+        );
+    }
+
+    if snapshot.radar.launcher_running {
+        return "Leyline — HoYoPlay open, waiting for game launch".to_string();
+    }
+
+    "Leyline — Waiting for GenshinImpact.exe".to_string()
+}
+
+fn spawn_locator_loop(app: AppHandle, locator: Arc<Mutex<ServerLocator>>) {
     std::thread::spawn(move || loop {
-        let snapshot = {
-            let mut guard = match radar.lock() {
-                Ok(g) => g,
-                Err(_) => {
-                    std::thread::sleep(Duration::from_secs(2));
-                    continue;
-                }
-            };
-            guard.scan()
-        };
-
-        if let Ok(mut latest) = latest_snapshot.lock() {
-            *latest = snapshot.clone();
+        if let Ok(snapshot) = poll_locator(&locator) {
+            if let Some(tray) = app.tray_by_id("leyline-tray") {
+                let _ = tray.set_tooltip(Some(format_tray_tooltip(&snapshot)));
+            }
+            let _ = app.emit(LOCATOR_EVENT, &snapshot);
         }
-
-        if let Some(tray) = app.tray_by_id("leyline-tray") {
-            let tooltip = if let Some(ref proc_info) = snapshot.primary {
-                format!(
-                    "Leyline — Connected to {} (PID {})",
-                    proc_info.process_name, proc_info.pid
-                )
-            } else if snapshot.launcher_running {
-                "Leyline — HoYoPlay open, waiting for game launch".to_string()
-            } else {
-                "Leyline — Waiting for GenshinImpact.exe".to_string()
-            };
-            let _ = tray.set_tooltip(Some(tooltip));
-        }
-
-        let _ = app.emit(RADAR_EVENT, &snapshot);
         std::thread::sleep(Duration::from_secs(2));
     });
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let mut initial_radar = ProcessRadar::new();
-    let initial_snapshot = initial_radar.scan();
-
-    let radar = Arc::new(Mutex::new(initial_radar));
-    let latest_snapshot = Arc::new(Mutex::new(initial_snapshot));
-
-    let radar_for_thread = Arc::clone(&radar);
-    let latest_for_thread = Arc::clone(&latest_snapshot);
+    let locator = Arc::new(Mutex::new(ServerLocator::windows_default()));
+    let locator_for_thread = Arc::clone(&locator);
 
     tauri::Builder::default()
-        .manage(AppState {
-            radar,
-            latest_snapshot,
-        })
+        .manage(AppState { locator })
         .setup(move |app| {
             setup_tray(app.handle())?;
-            spawn_radar_loop(app.handle().clone(), radar_for_thread, latest_for_thread);
+            spawn_locator_loop(app.handle().clone(), locator_for_thread);
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -148,7 +133,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            get_radar_snapshot,
+            get_locator_snapshot,
             minimize_to_tray
         ])
         .run(tauri::generate_context!())
