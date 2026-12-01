@@ -9,7 +9,8 @@ const LAUNCHER_EXES: &[&str] = &["hyp.exe", "launcher.exe"];
 
 /// Raw process entry extracted from the OS process table before filtering.
 #[derive(Debug, Clone)]
-pub struct RawProcessEntry {
+pub struct RawProcessEntry
+{
     pub pid: u32,
     pub name: String,
     pub exe_path: Option<String>,
@@ -18,26 +19,33 @@ pub struct RawProcessEntry {
 }
 
 /// Stateful process radar that scans Windows for Genshin Impact clients.
-pub struct ProcessRadar {
+pub struct ProcessRadar
+{
     system: System,
 }
 
-impl Default for ProcessRadar {
-    fn default() -> Self {
+impl Default for ProcessRadar
+{
+    fn default() -> Self
+    {
         Self::new()
     }
 }
 
-impl ProcessRadar {
+impl ProcessRadar
+{
     /// Creates a new process radar backed by `sysinfo::System`.
-    pub fn new() -> Self {
-        Self {
+    pub fn new() -> Self
+    {
+        Self
+        {
             system: System::new(),
         }
     }
 
     /// Scans the active OS process list and returns a `RadarSnapshot`.
-    pub fn scan(&mut self) -> RadarSnapshot {
+    pub fn scan(&mut self) -> RadarSnapshot
+    {
         let refresh_kind = ProcessRefreshKind::nothing()
             .with_exe(UpdateKind::OnlyIfNotSet)
             .with_memory();
@@ -49,7 +57,8 @@ impl ProcessRadar {
             .system
             .processes()
             .iter()
-            .map(|(pid, proc_info)| RawProcessEntry {
+            .map(|(pid, proc_info)| RawProcessEntry
+            {
                 pid: pid.as_u32(),
                 name: proc_info.name().to_string_lossy().into_owned(),
                 exe_path: proc_info
@@ -64,16 +73,20 @@ impl ProcessRadar {
     }
 }
 
-impl ProcessScanner for ProcessRadar {
-    fn scan(&mut self) -> RadarSnapshot {
+impl ProcessScanner for ProcessRadar
+{
+    fn scan(&mut self) -> RadarSnapshot
+    {
         ProcessRadar::scan(self)
     }
 }
 
 /// Matches a process name against known Genshin Impact client executables.
-pub fn match_genshin_edition(process_name: &str) -> Option<GameEdition> {
+pub fn match_genshin_edition(process_name: &str) -> Option<GameEdition>
+{
     let normalized = process_name.trim().to_ascii_lowercase();
-    match normalized.as_str() {
+    match normalized.as_str()
+    {
         GLOBAL_EXE => Some(GameEdition::Global),
         CN_EXE => Some(GameEdition::China),
         _ => None,
@@ -81,7 +94,8 @@ pub fn match_genshin_edition(process_name: &str) -> Option<GameEdition> {
 }
 
 /// Checks if a process name corresponds to the HoYoPlay / Genshin launcher.
-pub fn is_launcher_process(process_name: &str) -> bool {
+pub fn is_launcher_process(process_name: &str) -> bool
+{
     let normalized = process_name.trim().to_ascii_lowercase();
     LAUNCHER_EXES.contains(&normalized.as_str())
 }
@@ -91,19 +105,24 @@ pub fn build_snapshot(
     entries: &[RawProcessEntry],
     scanned_at_unix_ms: u64,
     is_elevated: bool,
-) -> RadarSnapshot {
+) -> RadarSnapshot
+{
     let mut launcher_running = false;
     let mut processes = Vec::new();
 
-    for entry in entries {
-        if is_launcher_process(&entry.name) {
+    for entry in entries
+    {
+        if is_launcher_process(&entry.name)
+        {
             launcher_running = true;
             continue;
         }
 
-        if let Some(edition) = match_genshin_edition(&entry.name) {
+        if let Some(edition) = match_genshin_edition(&entry.name)
+        {
             let memory_mb = ((entry.memory_bytes as f64) / (1024.0 * 1024.0) * 10.0).round() / 10.0;
-            processes.push(GameProcessInfo {
+            processes.push(GameProcessInfo
+            {
                 pid: entry.pid,
                 process_name: entry.name.clone(),
                 edition,
@@ -117,7 +136,8 @@ pub fn build_snapshot(
     processes.sort_by_key(|p| p.pid);
     let primary = processes.first().cloned();
 
-    RadarSnapshot {
+    RadarSnapshot
+    {
         detected: primary.is_some(),
         launcher_running,
         primary,
@@ -130,7 +150,8 @@ pub fn build_snapshot(
 
 /// Returns `true` when the current process runs with Administrator privileges on Windows.
 #[cfg(target_os = "windows")]
-pub fn is_process_elevated() -> bool {
+pub fn is_process_elevated() -> bool
+{
     use std::mem::size_of;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::Security::{
@@ -138,9 +159,11 @@ pub fn is_process_elevated() -> bool {
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-    unsafe {
+    unsafe
+    {
         let mut token: HANDLE = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0
+        {
             return false;
         }
 
@@ -160,16 +183,20 @@ pub fn is_process_elevated() -> bool {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn is_process_elevated() -> bool {
+pub fn is_process_elevated() -> bool
+{
     false
 }
 
 #[cfg(test)]
-mod tests {
+mod tests
+{
     use super::*;
 
-    fn entry(pid: u32, name: &str, mem_mb: u64) -> RawProcessEntry {
-        RawProcessEntry {
+    fn entry(pid: u32, name: &str, mem_mb: u64) -> RawProcessEntry
+    {
+        RawProcessEntry
+        {
             pid,
             name: name.to_string(),
             exe_path: Some(format!("C:\\Games\\Genshin\\{name}")),
@@ -179,7 +206,8 @@ mod tests {
     }
 
     #[test]
-    fn matches_global_and_cn_case_insensitively() {
+    fn matches_global_and_cn_case_insensitively()
+    {
         assert_eq!(
             match_genshin_edition("GenshinImpact.exe"),
             Some(GameEdition::Global)
@@ -196,7 +224,8 @@ mod tests {
     }
 
     #[test]
-    fn builds_snapshot_when_idle_with_launcher() {
+    fn builds_snapshot_when_idle_with_launcher()
+    {
         let raw = vec![entry(101, "explorer.exe", 90), entry(202, "HYP.exe", 180)];
 
         let snap = build_snapshot(&raw, 1_700_000_000_000, false);
@@ -208,7 +237,8 @@ mod tests {
     }
 
     #[test]
-    fn detects_active_genshin_and_picks_primary_by_pid() {
+    fn detects_active_genshin_and_picks_primary_by_pid()
+    {
         let raw = vec![
             entry(5400, "GenshinImpact.exe", 4096),
             entry(1200, "chrome.exe", 512),

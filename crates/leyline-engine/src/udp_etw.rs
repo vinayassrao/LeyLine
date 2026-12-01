@@ -13,14 +13,16 @@ pub const FLOW_TTL_MS: u64 = 25_000;
 
 /// Direction of an observed UDP datagram relative to the local game client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PacketDirection {
+pub enum PacketDirection
+{
     Outbound,
     Inbound,
 }
 
 /// Decoded UDP packet metadata extracted from an ETW kernel network event.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UdpPacketSample {
+pub struct UdpPacketSample
+{
     pub pid: u32,
     pub direction: PacketDirection,
     pub local_addr: IpAddr,
@@ -31,7 +33,8 @@ pub struct UdpPacketSample {
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
-struct FlowKey {
+struct FlowKey
+{
     pid: u32,
     local_addr: IpAddr,
     local_port: u16,
@@ -40,7 +43,8 @@ struct FlowKey {
 }
 
 #[derive(Debug, Clone)]
-struct FlowAccumulator {
+struct FlowAccumulator
+{
     packets_tx: u64,
     packets_rx: u64,
     bytes_tx: u64,
@@ -50,22 +54,28 @@ struct FlowAccumulator {
 
 /// Thread-safe sliding-window aggregator that turns raw UDP packet samples into per-PID flows.
 #[derive(Debug, Default)]
-pub struct UdpFlowAggregator {
+pub struct UdpFlowAggregator
+{
     flows: Mutex<HashMap<FlowKey, FlowAccumulator>>,
 }
 
-impl UdpFlowAggregator {
-    pub fn new() -> Self {
+impl UdpFlowAggregator
+{
+    pub fn new() -> Self
+    {
         Self::default()
     }
 
     /// Records a single UDP packet observation into the sliding window table.
-    pub fn record(&self, sample: UdpPacketSample, now_unix_ms: u64) {
-        if !is_routable_remote_endpoint(sample.remote_addr, sample.remote_port) {
+    pub fn record(&self, sample: UdpPacketSample, now_unix_ms: u64)
+    {
+        if !is_routable_remote_endpoint(sample.remote_addr, sample.remote_port)
+        {
             return;
         }
 
-        let key = FlowKey {
+        let key = FlowKey
+        {
             pid: sample.pid,
             local_addr: sample.local_addr,
             local_port: sample.local_port,
@@ -73,11 +83,13 @@ impl UdpFlowAggregator {
             remote_port: sample.remote_port,
         };
 
-        let Ok(mut guard) = self.flows.lock() else {
+        let Ok(mut guard) = self.flows.lock() else
+        {
             return;
         };
 
-        let entry = guard.entry(key).or_insert(FlowAccumulator {
+        let entry = guard.entry(key).or_insert(FlowAccumulator
+        {
             packets_tx: 0,
             packets_rx: 0,
             bytes_tx: 0,
@@ -85,12 +97,15 @@ impl UdpFlowAggregator {
             last_seen_unix_ms: now_unix_ms,
         });
 
-        match sample.direction {
-            PacketDirection::Outbound => {
+        match sample.direction
+        {
+            PacketDirection::Outbound =>
+            {
                 entry.packets_tx = entry.packets_tx.saturating_add(1);
                 entry.bytes_tx = entry.bytes_tx.saturating_add(sample.byte_len);
             }
-            PacketDirection::Inbound => {
+            PacketDirection::Inbound =>
+            {
                 entry.packets_rx = entry.packets_rx.saturating_add(1);
                 entry.bytes_rx = entry.bytes_rx.saturating_add(sample.byte_len);
             }
@@ -99,8 +114,10 @@ impl UdpFlowAggregator {
     }
 
     /// Returns active UDP flows for `pid`, pruning expired entries and ranking gameplay candidates first.
-    pub fn flows_for_pid(&self, pid: u32, now_unix_ms: u64) -> Vec<RawUdpFlow> {
-        let Ok(mut guard) = self.flows.lock() else {
+    pub fn flows_for_pid(&self, pid: u32, now_unix_ms: u64) -> Vec<RawUdpFlow>
+    {
+        let Ok(mut guard) = self.flows.lock() else
+        {
             return Vec::new();
         };
 
@@ -109,7 +126,8 @@ impl UdpFlowAggregator {
         let mut flows: Vec<RawUdpFlow> = guard
             .iter()
             .filter(|(k, _)| k.pid == pid)
-            .map(|(k, acc)| RawUdpFlow {
+            .map(|(k, acc)| RawUdpFlow
+            {
                 pid: k.pid,
                 local_addr: k.local_addr,
                 local_port: k.local_port,
@@ -123,7 +141,8 @@ impl UdpFlowAggregator {
             })
             .collect();
 
-        flows.sort_by(|a, b| {
+        flows.sort_by(|a, b|
+        {
             score_gameplay_flow(b)
                 .cmp(&score_gameplay_flow(a))
                 .then_with(|| b.last_seen_unix_ms.cmp(&a.last_seen_unix_ms))
@@ -134,18 +153,23 @@ impl UdpFlowAggregator {
 }
 
 /// Scores a UDP flow by how strongly it matches a Genshin Impact KCP gameplay session.
-pub fn score_gameplay_flow(flow: &RawUdpFlow) -> u64 {
+pub fn score_gameplay_flow(flow: &RawUdpFlow) -> u64
+{
     let mut score = flow.packets_tx.saturating_add(flow.packets_rx);
 
     // Bidirectional traffic strongly indicates an active handshake/tick loop rather than a probe.
-    if flow.packets_tx > 0 && flow.packets_rx > 0 {
+    if flow.packets_tx > 0 && flow.packets_rx > 0
+    {
         score = score.saturating_add(50_000);
     }
 
     // Genshin Impact's primary KCP/UDP gameplay ports are 22101 and 22102.
-    if matches!(flow.remote_port, 22101 | 22102) {
+    if matches!(flow.remote_port, 22101 | 22102)
+    {
         score = score.saturating_add(100_000);
-    } else if (22100..=22200).contains(&flow.remote_port) {
+    }
+    else if (22100..=22200).contains(&flow.remote_port)
+    {
         score = score.saturating_add(25_000);
     }
 
@@ -160,12 +184,15 @@ fn build_udp_sample(
     saddr: IpAddr,
     dport: u16,
     sport: u16,
-) -> UdpPacketSample {
-    let (local_addr, local_port, remote_addr, remote_port) = match direction {
+) -> UdpPacketSample
+{
+    let (local_addr, local_port, remote_addr, remote_port) = match direction
+    {
         PacketDirection::Outbound => (saddr, sport, daddr, dport),
         PacketDirection::Inbound => (daddr, dport, saddr, sport),
     };
-    UdpPacketSample {
+    UdpPacketSample
+    {
         pid,
         direction,
         local_addr,
@@ -179,14 +206,17 @@ fn build_udp_sample(
 /// Parses `Microsoft-Windows-Kernel-Network` Event IDs 42 (UDP/IPv4 Send) and 43 (UDP/IPv4 Recv).
 ///
 /// Manifest field order: `PID(u32)`, `size(u32)`, `daddr(u32)`, `saddr(u32)`, `dport(u16)`, `sport(u16)`.
-pub fn parse_kernel_network_udp_ipv4(event_id: u16, payload: &[u8]) -> Option<UdpPacketSample> {
-    let direction = match event_id {
+pub fn parse_kernel_network_udp_ipv4(event_id: u16, payload: &[u8]) -> Option<UdpPacketSample>
+{
+    let direction = match event_id
+    {
         42 => PacketDirection::Outbound,
         43 => PacketDirection::Inbound,
         _ => return None,
     };
 
-    if payload.len() < 20 {
+    if payload.len() < 20
+    {
         return None;
     }
 
@@ -215,14 +245,17 @@ pub fn parse_kernel_network_udp_ipv4(event_id: u16, payload: &[u8]) -> Option<Ud
 /// Parses `Microsoft-Windows-Kernel-Network` Event IDs 58 (UDP/IPv6 Send) and 59 (UDP/IPv6 Recv).
 ///
 /// Manifest field order: `PID(u32)`, `size(u32)`, `daddr([u8;16])`, `saddr([u8;16])`, `dport(u16)`, `sport(u16)`.
-pub fn parse_kernel_network_udp_ipv6(event_id: u16, payload: &[u8]) -> Option<UdpPacketSample> {
-    let direction = match event_id {
+pub fn parse_kernel_network_udp_ipv6(event_id: u16, payload: &[u8]) -> Option<UdpPacketSample>
+{
+    let direction = match event_id
+    {
         58 => PacketDirection::Outbound,
         59 => PacketDirection::Inbound,
         _ => return None,
     };
 
-    if payload.len() < 44 {
+    if payload.len() < 44
+    {
         return None;
     }
 
@@ -245,7 +278,8 @@ pub fn parse_kernel_network_udp_ipv6(event_id: u16, payload: &[u8]) -> Option<Ud
 }
 
 /// Real-time Windows ETW UDP monitor subscribing to `Microsoft-Windows-Kernel-Network`.
-pub struct EtwUdpMonitor {
+pub struct EtwUdpMonitor
+{
     aggregator: Arc<UdpFlowAggregator>,
     status: Arc<Mutex<UdpCaptureStatus>>,
     #[cfg(target_os = "windows")]
@@ -256,17 +290,22 @@ pub struct EtwUdpMonitor {
     session_name_wide: Vec<u16>,
 }
 
-impl Default for EtwUdpMonitor {
-    fn default() -> Self {
+impl Default for EtwUdpMonitor
+{
+    fn default() -> Self
+    {
         Self::start()
     }
 }
 
-impl EtwUdpMonitor {
+impl EtwUdpMonitor
+{
     /// Starts the background ETW session; gracefully falls back to `ElevationRequired` if not Admin.
-    pub fn start() -> Self {
+    pub fn start() -> Self
+    {
         let aggregator = Arc::new(UdpFlowAggregator::new());
-        let initial_status = UdpCaptureStatus {
+        let initial_status = UdpCaptureStatus
+        {
             mode: CaptureModeStatus::Unavailable,
             detail: "Initializing ETW UDP flow monitor...".to_string(),
         };
@@ -287,7 +326,8 @@ impl EtwUdpMonitor {
                 session_name_wide.clone(),
             );
 
-            Self {
+            Self
+            {
                 aggregator,
                 status,
                 trace_handle,
@@ -298,8 +338,10 @@ impl EtwUdpMonitor {
 
         #[cfg(not(target_os = "windows"))]
         {
-            if let Ok(mut s) = status.lock() {
-                *s = UdpCaptureStatus {
+            if let Ok(mut s) = status.lock()
+            {
+                *s = UdpCaptureStatus
+                {
                     mode: CaptureModeStatus::Unavailable,
                     detail: "ETW UDP capture is only supported on Windows".to_string(),
                 };
@@ -309,51 +351,67 @@ impl EtwUdpMonitor {
     }
 }
 
-impl UdpFlowTracker for EtwUdpMonitor {
-    fn status(&self) -> UdpCaptureStatus {
+impl UdpFlowTracker for EtwUdpMonitor
+{
+    fn status(&self) -> UdpCaptureStatus
+    {
         self.status
             .lock()
             .map(|s| s.clone())
-            .unwrap_or(UdpCaptureStatus {
+            .unwrap_or(UdpCaptureStatus
+            {
                 mode: CaptureModeStatus::Unavailable,
                 detail: "ETW status lock poisoned".to_string(),
             })
     }
 
-    fn active_flows_for_pid(&self, pid: u32, now_unix_ms: u64) -> Vec<RawUdpFlow> {
+    fn active_flows_for_pid(&self, pid: u32, now_unix_ms: u64) -> Vec<RawUdpFlow>
+    {
         self.aggregator.flows_for_pid(pid, now_unix_ms)
     }
 }
 
 #[cfg(target_os = "windows")]
-impl Drop for EtwUdpMonitor {
-    fn drop(&mut self) {
+impl Drop for EtwUdpMonitor
+{
+    fn drop(&mut self)
+    {
         self.stop_requested.store(true, Ordering::Release);
-        let had_active_trace = if let Ok(mut guard) = self.trace_handle.lock() {
-            if let Some(handle) = guard.take() {
-                unsafe {
+        let had_active_trace = if let Ok(mut guard) = self.trace_handle.lock()
+        {
+            if let Some(handle) = guard.take()
+            {
+                unsafe
+                {
                     windows_sys::Win32::System::Diagnostics::Etw::CloseTrace(
-                        windows_sys::Win32::System::Diagnostics::Etw::PROCESSTRACE_HANDLE {
+                        windows_sys::Win32::System::Diagnostics::Etw::PROCESSTRACE_HANDLE
+                        {
                             Value: handle,
                         },
                     );
                 }
                 true
-            } else {
+            }
+            else
+            {
                 false
             }
-        } else {
+        }
+        else
+        {
             false
         };
 
-        if had_active_trace {
+        if had_active_trace
+        {
             windows_etw::stop_existing_trace_session(&self.session_name_wide);
         }
     }
 }
 
 #[cfg(target_os = "windows")]
-mod windows_etw {
+mod windows_etw
+{
     use std::mem::size_of;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
@@ -374,7 +432,8 @@ mod windows_etw {
     use super::{parse_kernel_network_udp_ipv4, parse_kernel_network_udp_ipv6, UdpFlowAggregator};
 
     /// `Microsoft-Windows-Kernel-Network` (`{7DD42A49-5329-4832-8DFD-43D979153A88}`).
-    const KERNEL_NETWORK_GUID: GUID = GUID {
+    const KERNEL_NETWORK_GUID: GUID = GUID
+    {
         data1: 0x7DD4_2A49,
         data2: 0x5329,
         data3: 0x4832,
@@ -385,10 +444,12 @@ mod windows_etw {
     const KEYWORD_IPV6: u64 = 0x20;
     const INVALID_TRACE_HANDLE: u64 = u64::MAX;
 
-    pub fn stop_existing_trace_session(session_name_wide: &[u16]) {
+    pub fn stop_existing_trace_session(session_name_wide: &[u16])
+    {
         let mut buf = allocate_properties_buffer(session_name_wide);
         let props_ptr = buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
-        unsafe {
+        unsafe
+        {
             ControlTraceW(
                 CONTROLTRACE_HANDLE { Value: 0 },
                 session_name_wide.as_ptr(),
@@ -404,9 +465,12 @@ mod windows_etw {
         trace_handle_slot: Arc<Mutex<Option<u64>>>,
         stop_requested: Arc<AtomicBool>,
         session_name_wide: Vec<u16>,
-    ) {
-        std::thread::spawn(move || {
-            if stop_requested.load(Ordering::Acquire) {
+    )
+    {
+        std::thread::spawn(move ||
+        {
+            if stop_requested.load(Ordering::Acquire)
+            {
                 return;
             }
 
@@ -417,43 +481,55 @@ mod windows_etw {
             let mut start_err =
                 unsafe { StartTraceW(&mut session_handle, session_name_wide.as_ptr(), props_ptr) };
 
-            if start_err == ERROR_ALREADY_EXISTS {
+            if start_err == ERROR_ALREADY_EXISTS
+            {
                 stop_existing_trace_session(&session_name_wide);
                 props_buf = allocate_properties_buffer(&session_name_wide);
                 let retry_ptr = props_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
-                start_err = unsafe {
+                start_err = unsafe
+                {
                     StartTraceW(&mut session_handle, session_name_wide.as_ptr(), retry_ptr)
                 };
             }
 
-            if start_err != ERROR_SUCCESS {
-                let next_status = if start_err == ERROR_ACCESS_DENIED {
-                    UdpCaptureStatus {
+            if start_err != ERROR_SUCCESS
+            {
+                let next_status = if start_err == ERROR_ACCESS_DENIED
+                {
+                    UdpCaptureStatus
+                    {
                         mode: CaptureModeStatus::ElevationRequired,
                         detail: "Run Leyline as Administrator to unlock real-time ETW UDP server detection (TCP sockets remain active).".to_string(),
                     }
-                } else {
-                    UdpCaptureStatus {
+                }
+                else
+                {
+                    UdpCaptureStatus
+                    {
                         mode: CaptureModeStatus::Unavailable,
                         detail: format!("ETW StartTraceW failed (Win32 error {start_err})"),
                     }
                 };
-                if let Ok(mut guard) = status.lock() {
+                if let Ok(mut guard) = status.lock()
+                {
                     *guard = next_status;
                 }
                 return;
             }
 
-            if stop_requested.load(Ordering::Acquire) {
+            if stop_requested.load(Ordering::Acquire)
+            {
                 stop_existing_trace_session(&session_name_wide);
                 return;
             }
 
-            let enable_params = ENABLE_TRACE_PARAMETERS {
+            let enable_params = ENABLE_TRACE_PARAMETERS
+            {
                 Version: 2,
                 EnableProperty: 0,
                 ControlFlags: 0,
-                SourceId: GUID {
+                SourceId: GUID
+                {
                     data1: 0,
                     data2: 0,
                     data3: 0,
@@ -463,7 +539,8 @@ mod windows_etw {
                 FilterDescCount: 0,
             };
 
-            let enable_err = unsafe {
+            let enable_err = unsafe
+            {
                 EnableTraceEx2(
                     session_handle,
                     &KERNEL_NETWORK_GUID,
@@ -476,12 +553,18 @@ mod windows_etw {
                 )
             };
 
-            if enable_err != ERROR_SUCCESS {
-                if let Ok(mut guard) = status.lock() {
-                    *guard = UdpCaptureStatus {
-                        mode: if enable_err == ERROR_ACCESS_DENIED {
+            if enable_err != ERROR_SUCCESS
+            {
+                if let Ok(mut guard) = status.lock()
+                {
+                    *guard = UdpCaptureStatus
+                    {
+                        mode: if enable_err == ERROR_ACCESS_DENIED
+                        {
                             CaptureModeStatus::ElevationRequired
-                        } else {
+                        }
+                        else
+                        {
                             CaptureModeStatus::Unavailable
                         },
                         detail: format!("ETW EnableTraceEx2 failed (Win32 error {enable_err})"),
@@ -500,12 +583,16 @@ mod windows_etw {
             logfile.Context = ctx_ptr.cast();
 
             let consumer_handle = unsafe { OpenTraceW(&mut logfile) };
-            if consumer_handle.Value == INVALID_TRACE_HANDLE {
-                unsafe {
+            if consumer_handle.Value == INVALID_TRACE_HANDLE
+            {
+                unsafe
+                {
                     drop(Box::from_raw(ctx_ptr));
                 }
-                if let Ok(mut guard) = status.lock() {
-                    *guard = UdpCaptureStatus {
+                if let Ok(mut guard) = status.lock()
+                {
+                    *guard = UdpCaptureStatus
+                    {
                         mode: CaptureModeStatus::Unavailable,
                         detail: "ETW OpenTraceW returned invalid handle".to_string(),
                     };
@@ -514,8 +601,10 @@ mod windows_etw {
                 return;
             }
 
-            if stop_requested.load(Ordering::Acquire) {
-                unsafe {
+            if stop_requested.load(Ordering::Acquire)
+            {
+                unsafe
+                {
                     CloseTrace(consumer_handle);
                     drop(Box::from_raw(ctx_ptr));
                 }
@@ -523,12 +612,15 @@ mod windows_etw {
                 return;
             }
 
-            if let Ok(mut guard) = trace_handle_slot.lock() {
+            if let Ok(mut guard) = trace_handle_slot.lock()
+            {
                 *guard = Some(consumer_handle.Value);
             }
 
-            if let Ok(mut guard) = status.lock() {
-                *guard = UdpCaptureStatus {
+            if let Ok(mut guard) = status.lock()
+            {
+                *guard = UdpCaptureStatus
+                {
                     mode: CaptureModeStatus::Active,
                     detail:
                         "Real-time ETW UDP flow capture active (Microsoft-Windows-Kernel-Network)"
@@ -536,11 +628,14 @@ mod windows_etw {
                 };
             }
 
-            unsafe {
+            unsafe
+            {
                 let handles = [consumer_handle];
                 ProcessTrace(handles.as_ptr(), 1, std::ptr::null(), std::ptr::null());
-                if let Ok(mut guard) = trace_handle_slot.lock() {
-                    if let Some(handle_val) = guard.take() {
+                if let Ok(mut guard) = trace_handle_slot.lock()
+                {
+                    if let Some(handle_val) = guard.take()
+                    {
                         CloseTrace(PROCESSTRACE_HANDLE { Value: handle_val });
                     }
                 }
@@ -550,7 +645,8 @@ mod windows_etw {
     }
 
     /// Allocates an 8-byte aligned buffer (`Vec<u64>`) holding `EVENT_TRACE_PROPERTIES` + session name.
-    fn allocate_properties_buffer(session_name_wide: &[u16]) -> Vec<u64> {
+    fn allocate_properties_buffer(session_name_wide: &[u16]) -> Vec<u64>
+    {
         let props_size = size_of::<EVENT_TRACE_PROPERTIES>();
         let name_bytes = std::mem::size_of_val(session_name_wide);
         let total_size = props_size + name_bytes;
@@ -571,12 +667,15 @@ mod windows_etw {
         buffer
     }
 
-    unsafe extern "system" fn event_record_callback(event_record: *mut EVENT_RECORD) {
-        if event_record.is_null() {
+    unsafe extern "system" fn event_record_callback(event_record: *mut EVENT_RECORD)
+    {
+        if event_record.is_null()
+        {
             return;
         }
         let record = &*event_record;
-        if record.UserContext.is_null() || record.UserData.is_null() || record.UserDataLength == 0 {
+        if record.UserContext.is_null() || record.UserData.is_null() || record.UserDataLength == 0
+        {
             return;
         }
 
@@ -586,13 +685,15 @@ mod windows_etw {
             record.UserDataLength as usize,
         );
 
-        let sample = match event_id {
+        let sample = match event_id
+        {
             42 | 43 => parse_kernel_network_udp_ipv4(event_id, payload),
             58 | 59 => parse_kernel_network_udp_ipv6(event_id, payload),
             _ => None,
         };
 
-        if let Some(sample) = sample {
+        if let Some(sample) = sample
+        {
             let aggregator = &*(record.UserContext as *const Arc<UdpFlowAggregator>);
             aggregator.record(sample, crate::current_unix_ms());
         }
@@ -600,7 +701,8 @@ mod windows_etw {
 }
 
 #[cfg(test)]
-mod tests {
+mod tests
+{
     use super::*;
 
     fn build_ipv4_payload(
@@ -610,7 +712,8 @@ mod tests {
         saddr: [u8; 4],
         dport: u16,
         sport: u16,
-    ) -> Vec<u8> {
+    ) -> Vec<u8>
+    {
         let mut buf = Vec::with_capacity(28);
         buf.extend_from_slice(&pid.to_le_bytes());
         buf.extend_from_slice(&size.to_le_bytes());
@@ -624,7 +727,8 @@ mod tests {
     }
 
     #[test]
-    fn parses_kernel_network_udp_ipv4_send_and_recv() {
+    fn parses_kernel_network_udp_ipv4_send_and_recv()
+    {
         let tx_payload = build_ipv4_payload(
             8192,
             128,
@@ -658,14 +762,16 @@ mod tests {
     }
 
     #[test]
-    fn rejects_truncated_or_unknown_etw_events() {
+    fn rejects_truncated_or_unknown_etw_events()
+    {
         assert!(parse_kernel_network_udp_ipv4(42, &[0u8; 19]).is_none());
         assert!(parse_kernel_network_udp_ipv4(10, &[0u8; 24]).is_none());
         assert!(parse_kernel_network_udp_ipv6(58, &[0u8; 43]).is_none());
     }
 
     #[test]
-    fn parses_kernel_network_udp_ipv6() {
+    fn parses_kernel_network_udp_ipv6()
+    {
         let mut buf = Vec::with_capacity(48);
         buf.extend_from_slice(&4040u32.to_le_bytes());
         buf.extend_from_slice(&96u32.to_le_bytes());
@@ -684,13 +790,15 @@ mod tests {
     }
 
     #[test]
-    fn aggregator_ranks_kcp_gameplay_flow_highest_and_prunes_stale() {
+    fn aggregator_ranks_kcp_gameplay_flow_highest_and_prunes_stale()
+    {
         let agg = UdpFlowAggregator::new();
         let now = 100_000;
 
         // Stray outbound STUN/UDP probe on port 3478
         agg.record(
-            UdpPacketSample {
+            UdpPacketSample
+            {
                 pid: 777,
                 direction: PacketDirection::Outbound,
                 local_addr: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5)),
@@ -704,7 +812,8 @@ mod tests {
 
         // Active bidirectional KCP gameplay stream on port 22101
         agg.record(
-            UdpPacketSample {
+            UdpPacketSample
+            {
                 pid: 777,
                 direction: PacketDirection::Outbound,
                 local_addr: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5)),
@@ -716,7 +825,8 @@ mod tests {
             now - 500,
         );
         agg.record(
-            UdpPacketSample {
+            UdpPacketSample
+            {
                 pid: 777,
                 direction: PacketDirection::Inbound,
                 local_addr: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5)),
@@ -730,7 +840,8 @@ mod tests {
 
         // Stale flow beyond FLOW_TTL_MS
         agg.record(
-            UdpPacketSample {
+            UdpPacketSample
+            {
                 pid: 777,
                 direction: PacketDirection::Outbound,
                 local_addr: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5)),

@@ -2,7 +2,8 @@ import { Network } from "lucide-react";
 import type { DiscoveredEndpoint } from "../types/leyline";
 import { formatRegion, formatRole } from "../utils/format";
 
-interface ConnectionsTableProps {
+interface ConnectionsTableProps
+{
   udpFlows: DiscoveredEndpoint[];
   tcpConnections: DiscoveredEndpoint[];
 }
@@ -10,7 +11,8 @@ interface ConnectionsTableProps {
 export function ConnectionsTable({
   udpFlows,
   tcpConnections,
-}: ConnectionsTableProps) {
+}: ConnectionsTableProps)
+{
   const combined = [...udpFlows, ...tcpConnections];
 
   return (
@@ -45,7 +47,8 @@ export function ConnectionsTable({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/60">
-              {combined.map((item) => {
+              {combined.map((item) =>
+              {
                 const key = `${item.protocol}-${item.localAddr}:${item.localPort}-${item.remoteAddr}:${item.remotePort}`;
                 const isGameplay = item.role === "gameplay_kcp";
                 return (

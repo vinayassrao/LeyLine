@@ -12,22 +12,26 @@ use crate::udp_etw::EtwUdpMonitor;
 
 /// Dependency-inverted orchestrator combining process detection, TCP tables, ETW UDP flows,
 /// and region classification into a unified `ServerLocatorSnapshot`.
-pub struct ServerLocator {
+pub struct ServerLocator
+{
     radar: Box<dyn ProcessScanner>,
     tcp_inspector: Box<dyn TcpSocketInspector>,
     udp_tracker: Box<dyn UdpFlowTracker>,
     classifier: Box<dyn EndpointClassifier>,
 }
 
-impl ServerLocator {
+impl ServerLocator
+{
     /// Constructs a `ServerLocator` with explicit injected dependencies (DIP).
     pub fn new(
         radar: Box<dyn ProcessScanner>,
         tcp_inspector: Box<dyn TcpSocketInspector>,
         udp_tracker: Box<dyn UdpFlowTracker>,
         classifier: Box<dyn EndpointClassifier>,
-    ) -> Self {
-        Self {
+    ) -> Self
+    {
+        Self
+        {
             radar,
             tcp_inspector,
             udp_tracker,
@@ -36,7 +40,8 @@ impl ServerLocator {
     }
 
     /// Creates the default production `ServerLocator` wired to Windows native providers.
-    pub fn windows_default() -> Self {
+    pub fn windows_default() -> Self
+    {
         Self::new(
             Box::new(ProcessRadar::new()),
             Box::new(WindowsTcpInspector::new()),
@@ -46,18 +51,22 @@ impl ServerLocator {
     }
 
     /// Scans Genshin's process state and resolves its active UDP/TCP server endpoints.
-    pub fn locate(&mut self) -> ServerLocatorSnapshot {
+    pub fn locate(&mut self) -> ServerLocatorSnapshot
+    {
         let now_ms = current_unix_ms();
         self.locate_at(now_ms)
     }
 
     /// Deterministic variant taking an explicit timestamp (simplifies unit testing).
-    pub fn locate_at(&mut self, now_unix_ms: u64) -> ServerLocatorSnapshot {
+    pub fn locate_at(&mut self, now_unix_ms: u64) -> ServerLocatorSnapshot
+    {
         let radar = self.radar.scan();
         let udp_capture = self.udp_tracker.status();
 
-        let Some(ref primary_proc) = radar.primary else {
-            return ServerLocatorSnapshot {
+        let Some(ref primary_proc) = radar.primary else
+        {
+            return ServerLocatorSnapshot
+            {
                 radar,
                 active_game_server: None,
                 udp_flows: Vec::new(),
@@ -73,7 +82,8 @@ impl ServerLocator {
             .udp_tracker
             .active_flows_for_pid(pid, now_unix_ms)
             .into_iter()
-            .map(|flow| {
+            .map(|flow|
+            {
                 let classified = self.classifier.classify(
                     flow.remote_addr,
                     flow.remote_port,
@@ -81,7 +91,8 @@ impl ServerLocator {
                     flow.packets_tx,
                     flow.packets_rx,
                 );
-                DiscoveredEndpoint {
+                DiscoveredEndpoint
+                {
                     protocol: TransportProtocol::Udp,
                     role: classified.role,
                     local_addr: flow.local_addr.to_string(),
@@ -104,7 +115,8 @@ impl ServerLocator {
         let mut tcp_connections: Vec<DiscoveredEndpoint> = raw_tcp
             .into_iter()
             .filter(|sock| seen_tcp.insert((sock.remote_addr, sock.remote_port, sock.local_port)))
-            .map(|sock| {
+            .map(|sock|
+            {
                 let classified = self.classifier.classify(
                     sock.remote_addr,
                     sock.remote_port,
@@ -112,7 +124,8 @@ impl ServerLocator {
                     0,
                     0,
                 );
-                DiscoveredEndpoint {
+                DiscoveredEndpoint
+                {
                     protocol: TransportProtocol::Tcp,
                     role: classified.role,
                     local_addr: sock.local_addr.to_string(),
@@ -130,7 +143,8 @@ impl ServerLocator {
             })
             .collect();
 
-        tcp_connections.sort_by(|a, b| {
+        tcp_connections.sort_by(|a, b|
+        {
             let a_est = a.state == "ESTABLISHED";
             let b_est = b.state == "ESTABLISHED";
             b_est
@@ -145,7 +159,8 @@ impl ServerLocator {
             .cloned()
             .or_else(|| udp_flows.first().cloned());
 
-        ServerLocatorSnapshot {
+        ServerLocatorSnapshot
+        {
             radar,
             active_game_server,
             udp_flows,
@@ -157,7 +172,8 @@ impl ServerLocator {
 }
 
 #[cfg(test)]
-mod tests {
+mod tests
+{
     use std::net::{IpAddr, Ipv4Addr};
 
     use leyline_shared::{
@@ -171,9 +187,12 @@ mod tests {
     use crate::traits::{RawTcpSocket, RawUdpFlow};
 
     struct MockRadar(Option<GameProcessInfo>);
-    impl ProcessScanner for MockRadar {
-        fn scan(&mut self) -> RadarSnapshot {
-            RadarSnapshot {
+    impl ProcessScanner for MockRadar
+    {
+        fn scan(&mut self) -> RadarSnapshot
+        {
+            RadarSnapshot
+            {
                 detected: self.0.is_some(),
                 launcher_running: false,
                 primary: self.0.clone(),
@@ -186,21 +205,27 @@ mod tests {
     }
 
     struct MockTcp(Vec<RawTcpSocket>);
-    impl TcpSocketInspector for MockTcp {
-        fn list_pid_sockets(&self, pid: u32) -> Result<Vec<RawTcpSocket>, EngineError> {
+    impl TcpSocketInspector for MockTcp
+    {
+        fn list_pid_sockets(&self, pid: u32) -> Result<Vec<RawTcpSocket>, EngineError>
+        {
             Ok(self.0.iter().filter(|s| s.pid == pid).cloned().collect())
         }
     }
 
-    struct MockUdp {
+    struct MockUdp
+    {
         status: UdpCaptureStatus,
         flows: Vec<RawUdpFlow>,
     }
-    impl UdpFlowTracker for MockUdp {
-        fn status(&self) -> UdpCaptureStatus {
+    impl UdpFlowTracker for MockUdp
+    {
+        fn status(&self) -> UdpCaptureStatus
+        {
             self.status.clone()
         }
-        fn active_flows_for_pid(&self, pid: u32, _now_unix_ms: u64) -> Vec<RawUdpFlow> {
+        fn active_flows_for_pid(&self, pid: u32, _now_unix_ms: u64) -> Vec<RawUdpFlow>
+        {
             self.flows
                 .iter()
                 .filter(|f| f.pid == pid)
@@ -210,12 +235,15 @@ mod tests {
     }
 
     #[test]
-    fn returns_empty_endpoints_when_genshin_not_running() {
+    fn returns_empty_endpoints_when_genshin_not_running()
+    {
         let mut locator = ServerLocator::new(
             Box::new(MockRadar(None)),
             Box::new(MockTcp(vec![])),
-            Box::new(MockUdp {
-                status: UdpCaptureStatus {
+            Box::new(MockUdp
+            {
+                status: UdpCaptureStatus
+                {
                     mode: CaptureModeStatus::Active,
                     detail: "ok".to_string(),
                 },
@@ -232,8 +260,10 @@ mod tests {
     }
 
     #[test]
-    fn selects_kcp_udp_server_as_active_game_server_and_sorts_established_tcp() {
-        let proc_info = GameProcessInfo {
+    fn selects_kcp_udp_server_as_active_game_server_and_sorts_established_tcp()
+    {
+        let proc_info = GameProcessInfo
+        {
             pid: 9001,
             process_name: "GenshinImpact.exe".to_string(),
             edition: GameEdition::Global,
@@ -245,7 +275,8 @@ mod tests {
         let mut locator = ServerLocator::new(
             Box::new(MockRadar(Some(proc_info))),
             Box::new(MockTcp(vec![
-                RawTcpSocket {
+                RawTcpSocket
+                {
                     pid: 9001,
                     local_addr: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
                     local_port: 50001,
@@ -253,7 +284,8 @@ mod tests {
                     remote_port: 443,
                     state: "TIME_WAIT".to_string(),
                 },
-                RawTcpSocket {
+                RawTcpSocket
+                {
                     pid: 9001,
                     local_addr: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
                     local_port: 50002,
@@ -262,12 +294,15 @@ mod tests {
                     state: "ESTABLISHED".to_string(),
                 },
             ])),
-            Box::new(MockUdp {
-                status: UdpCaptureStatus {
+            Box::new(MockUdp
+            {
+                status: UdpCaptureStatus
+                {
                     mode: CaptureModeStatus::Active,
                     detail: "active".to_string(),
                 },
-                flows: vec![RawUdpFlow {
+                flows: vec![RawUdpFlow
+                {
                     pid: 9001,
                     local_addr: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
                     local_port: 54000,

@@ -2,11 +2,13 @@ import { Activity, Cpu, FolderOpen, Radar } from "lucide-react";
 import type { RadarSnapshot } from "../types/leyline";
 import { formatEdition, formatUptime } from "../utils/format";
 
-interface ProcessStatusCardProps {
+interface ProcessStatusCardProps
+{
   radar: RadarSnapshot | null;
 }
 
-export function ProcessStatusCard({ radar }: ProcessStatusCardProps) {
+export function ProcessStatusCard({ radar }: ProcessStatusCardProps)
+{
   const primary = radar?.primary ?? null;
 
   return (

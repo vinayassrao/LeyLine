@@ -1,49 +1,109 @@
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use leyline_engine::ServerLocator;
-use leyline_shared::ServerLocatorSnapshot;
+use leyline_engine::DiagnosticsCoordinator;
+use leyline_shared::{DiagnosticsSnapshot, ServerHealthStatus};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, State, WindowEvent,
 };
 
-const LOCATOR_EVENT: &str = "leyline://locator-snapshot";
+const DIAGNOSTICS_EVENT: &str = "leyline://diagnostics-snapshot";
 
-struct AppState {
-    locator: Arc<Mutex<ServerLocator>>,
+struct AppState
+{
+    coordinator: Arc<Mutex<DiagnosticsCoordinator>>,
 }
 
-fn poll_locator(locator: &Mutex<ServerLocator>) -> Result<ServerLocatorSnapshot, String> {
-    let mut guard = locator
+fn poll_coordinator(
+    coordinator: &Mutex<DiagnosticsCoordinator>,
+) -> Result<DiagnosticsSnapshot, String>
+{
+    let mut guard = coordinator
         .lock()
-        .map_err(|_| "Failed to acquire server locator lock".to_string())?;
-    Ok(guard.locate())
+        .map_err(|_| "Failed to acquire diagnostics coordinator lock".to_string())?;
+    Ok(guard.tick())
 }
 
 #[tauri::command]
-fn get_locator_snapshot(state: State<'_, AppState>) -> Result<ServerLocatorSnapshot, String> {
-    poll_locator(&state.locator)
+fn get_diagnostics_snapshot(state: State<'_, AppState>) -> Result<DiagnosticsSnapshot, String>
+{
+    poll_coordinator(&state.coordinator)
+}
+
+fn parse_optional_ip(raw: Option<String>, ctx: &str) -> Result<Option<IpAddr>, String>
+{
+    match raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    {
+        Some(text) => text
+            .parse::<IpAddr>()
+            .map(Some)
+            .map_err(|_| format!("Invalid IP address for {ctx}: {text}")),
+        None => Ok(None),
+    }
 }
 
 #[tauri::command]
-fn minimize_to_tray(app: AppHandle) -> Result<(), String> {
-    if let Some(window) = app.get_webview_window("main") {
+fn set_custom_probe_target(
+    state: State<'_, AppState>,
+    ip: Option<String>,
+    port: Option<u16>,
+    label: Option<String>,
+) -> Result<DiagnosticsSnapshot, String>
+{
+    let parsed = parse_optional_ip(ip, "custom target")?.map(|addr|
+    {
+        let display_label = label
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("Custom Target ({addr})"));
+        (addr, port.or(Some(443)), display_label)
+    });
+
+    let mut guard = state
+        .coordinator
+        .lock()
+        .map_err(|_| "Failed to acquire diagnostics coordinator lock".to_string())?;
+    guard.set_custom_target(parsed);
+    Ok(guard.tick())
+}
+
+#[tauri::command]
+fn trigger_traceroute(state: State<'_, AppState>, ip: Option<String>) -> Result<(), String>
+{
+    let parsed_ip = parse_optional_ip(ip, "traceroute")?;
+
+    let guard = state
+        .coordinator
+        .lock()
+        .map_err(|_| "Failed to acquire diagnostics coordinator lock".to_string())?;
+    guard.trigger_traceroute(parsed_ip)
+}
+
+#[tauri::command]
+fn minimize_to_tray(app: AppHandle) -> Result<(), String>
+{
+    if let Some(window) = app.get_webview_window("main")
+    {
         window.hide().map_err(|e| e.to_string())?;
     }
     Ok(())
 }
 
-fn show_main_window(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
+fn show_main_window(app: &AppHandle)
+{
+    if let Some(window) = app.get_webview_window("main")
+    {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
     }
 }
 
-fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+fn setup_tray(app: &AppHandle) -> tauri::Result<()>
+{
     let open_item = MenuItem::with_id(app, "open", "Open Leyline", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit Leyline", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open_item, &quit_item])?;
@@ -52,13 +112,16 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .menu(&menu)
         .tooltip("Leyline — Scanning for Genshin Impact")
         .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| match event.id.as_ref() {
+        .on_menu_event(|app, event| match event.id.as_ref()
+        {
             "open" => show_main_window(app),
             "quit" => app.exit(0),
             _ => {}
         })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
+        .on_tray_icon_event(|tray, event|
+        {
+            if let TrayIconEvent::Click
+            {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
@@ -78,62 +141,96 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-fn format_tray_tooltip(snapshot: &ServerLocatorSnapshot) -> String {
-    if let Some(ref server) = snapshot.active_game_server {
+fn format_tray_tooltip(snapshot: &DiagnosticsSnapshot) -> String
+{
+    let health = snapshot.latency.health;
+    let rtt_text = snapshot
+        .latency
+        .current_rtt_ms
+        .map(|r| format!("{r:.0} ms"))
+        .unwrap_or_else(|| "--".to_string());
+
+    if let Some(ref server) = snapshot.locator.active_game_server
+    {
         let region = server.geo.region.short_label();
         let city = server.geo.city.as_deref().unwrap_or("Locating");
         return format!(
-            "Leyline — {} ({}) · {}:{}",
-            region, city, server.remote_addr, server.remote_port
+            "Leyline — [{} · {}] {} ({}) · {}:{}",
+            health.label(),
+            rtt_text,
+            region,
+            city,
+            server.remote_addr,
+            server.remote_port
         );
     }
 
-    if let Some(ref proc_info) = snapshot.radar.primary {
+    if health != ServerHealthStatus::Unknown
+    {
+        if let Some(ref target) = snapshot.latency.target_ip
+        {
+            return format!("Leyline — [{} · {}] {}", health.label(), rtt_text, target);
+        }
+    }
+
+    if let Some(ref proc_info) = snapshot.locator.radar.primary
+    {
         return format!(
             "Leyline — {} (PID {}) · Locating game server",
             proc_info.process_name, proc_info.pid
         );
     }
 
-    if snapshot.radar.launcher_running {
+    if snapshot.locator.radar.launcher_running
+    {
         return "Leyline — HoYoPlay open, waiting for game launch".to_string();
     }
 
     "Leyline — Waiting for GenshinImpact.exe".to_string()
 }
 
-fn spawn_locator_loop(app: AppHandle, locator: Arc<Mutex<ServerLocator>>) {
-    std::thread::spawn(move || loop {
-        if let Ok(snapshot) = poll_locator(&locator) {
-            if let Some(tray) = app.tray_by_id("leyline-tray") {
+fn spawn_diagnostics_loop(app: AppHandle, coordinator: Arc<Mutex<DiagnosticsCoordinator>>)
+{
+    std::thread::spawn(move || loop
+    {
+        if let Ok(snapshot) = poll_coordinator(&coordinator)
+        {
+            if let Some(tray) = app.tray_by_id("leyline-tray")
+            {
                 let _ = tray.set_tooltip(Some(format_tray_tooltip(&snapshot)));
             }
-            let _ = app.emit(LOCATOR_EVENT, &snapshot);
+            let _ = app.emit(DIAGNOSTICS_EVENT, &snapshot);
         }
-        std::thread::sleep(Duration::from_secs(2));
+        std::thread::sleep(Duration::from_secs(1));
     });
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
-pub fn run() {
-    let locator = Arc::new(Mutex::new(ServerLocator::windows_default()));
-    let locator_for_thread = Arc::clone(&locator);
+pub fn run()
+{
+    let coordinator = Arc::new(Mutex::new(DiagnosticsCoordinator::windows_default()));
+    let coordinator_for_thread = Arc::clone(&coordinator);
 
     tauri::Builder::default()
-        .manage(AppState { locator })
-        .setup(move |app| {
+        .manage(AppState { coordinator })
+        .setup(move |app|
+        {
             setup_tray(app.handle())?;
-            spawn_locator_loop(app.handle().clone(), locator_for_thread);
+            spawn_diagnostics_loop(app.handle().clone(), coordinator_for_thread);
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event|
+        {
+            if let WindowEvent::CloseRequested { api, .. } = event
+            {
                 api.prevent_close();
                 let _ = window.hide();
             }
         })
         .invoke_handler(tauri::generate_handler![
-            get_locator_snapshot,
+            get_diagnostics_snapshot,
+            set_custom_probe_target,
+            trigger_traceroute,
             minimize_to_tray
         ])
         .run(tauri::generate_context!())

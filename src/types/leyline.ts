@@ -1,6 +1,7 @@
 export type GameEdition = "global" | "china";
 
-export interface GameProcessInfo {
+export interface GameProcessInfo
+{
   pid: number;
   processName: string;
   edition: GameEdition;
@@ -9,7 +10,8 @@ export interface GameProcessInfo {
   memoryMb: number;
 }
 
-export interface RadarSnapshot {
+export interface RadarSnapshot
+{
   detected: boolean;
   launcherRunning: boolean;
   primary: GameProcessInfo | null;
@@ -38,12 +40,14 @@ export type EndpointRole =
 
 export type CaptureModeStatus = "active" | "elevation_required" | "unavailable";
 
-export interface UdpCaptureStatus {
+export interface UdpCaptureStatus
+{
   mode: CaptureModeStatus;
   detail: string;
 }
 
-export interface GeoMetadata {
+export interface GeoMetadata
+{
   region: GenshinRegion;
   countryCode: string | null;
   city: string | null;
@@ -53,7 +57,8 @@ export interface GeoMetadata {
   source: string;
 }
 
-export interface DiscoveredEndpoint {
+export interface DiscoveredEndpoint
+{
   protocol: TransportProtocol;
   role: EndpointRole;
   localAddr: string;
@@ -69,11 +74,71 @@ export interface DiscoveredEndpoint {
   geo: GeoMetadata;
 }
 
-export interface ServerLocatorSnapshot {
+export interface ServerLocatorSnapshot
+{
   radar: RadarSnapshot;
   activeGameServer: DiscoveredEndpoint | null;
   udpFlows: DiscoveredEndpoint[];
   tcpConnections: DiscoveredEndpoint[];
   udpCapture: UdpCaptureStatus;
   resolvedAtUnixMs: number;
+}
+
+export type ServerHealthStatus = "green" | "yellow" | "red" | "unknown";
+
+export type ProbeMethod = "icmp" | "tcp_connect" | "none";
+
+export interface PingSample
+{
+  timestampUnixMs: number;
+  rttMs: number | null;
+  method: ProbeMethod;
+}
+
+export interface LatencyMetricsSnapshot
+{
+  targetIp: string | null;
+  targetLabel: string | null;
+  isCustomTarget: boolean;
+  currentRttMs: number | null;
+  avgRttMs: number | null;
+  minRttMs: number | null;
+  maxRttMs: number | null;
+  jitterMs: number | null;
+  packetLossPct: number;
+  samplesSent: number;
+  health: ServerHealthStatus;
+  healthReason: string;
+  recentSamples: PingSample[];
+}
+
+export interface TracerouteHop
+{
+  hopNumber: number;
+  hopIp: string | null;
+  avgRttMs: number | null;
+  minRttMs: number | null;
+  maxRttMs: number | null;
+  lossPct: number;
+  deltaMs: number | null;
+  isDestination: boolean;
+  isBottleneck: boolean;
+}
+
+export interface TracerouteReport
+{
+  targetIp: string;
+  completedAtUnixMs: number;
+  reachedDestination: boolean;
+  totalHops: number;
+  bottleneckSummary: string;
+  hops: TracerouteHop[];
+}
+
+export interface DiagnosticsSnapshot
+{
+  locator: ServerLocatorSnapshot;
+  latency: LatencyMetricsSnapshot;
+  traceroute: TracerouteReport | null;
+  tracerouteRunning: boolean;
 }

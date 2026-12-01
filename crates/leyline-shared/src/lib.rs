@@ -3,14 +3,18 @@ use serde::{Deserialize, Serialize};
 /// Supported Genshin Impact client editions.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum GameEdition {
+pub enum GameEdition
+{
     Global,
     China,
 }
 
-impl GameEdition {
-    pub fn label(self) -> &'static str {
-        match self {
+impl GameEdition
+{
+    pub fn label(self) -> &'static str
+    {
+        match self
+        {
             Self::Global => "Global (GenshinImpact.exe)",
             Self::China => "CN (YuanShen.exe)",
         }
@@ -20,7 +24,8 @@ impl GameEdition {
 /// Snapshot metadata for a detected Genshin Impact process.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct GameProcessInfo {
+pub struct GameProcessInfo
+{
     pub pid: u32,
     pub process_name: String,
     pub edition: GameEdition,
@@ -32,7 +37,8 @@ pub struct GameProcessInfo {
 /// Process radar snapshot pushed to the UI and system tray.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct RadarSnapshot {
+pub struct RadarSnapshot
+{
     pub detected: bool,
     pub launcher_running: bool,
     pub primary: Option<GameProcessInfo>,
@@ -45,7 +51,8 @@ pub struct RadarSnapshot {
 /// Network transport protocol for a discovered socket or flow.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
-pub enum TransportProtocol {
+pub enum TransportProtocol
+{
     Udp,
     Tcp,
 }
@@ -53,7 +60,8 @@ pub enum TransportProtocol {
 /// Known Genshin Impact regional server clusters.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
-pub enum GenshinRegion {
+pub enum GenshinRegion
+{
     Asia,
     America,
     Europe,
@@ -62,9 +70,12 @@ pub enum GenshinRegion {
     Unknown,
 }
 
-impl GenshinRegion {
-    pub fn short_label(self) -> &'static str {
-        match self {
+impl GenshinRegion
+{
+    pub fn short_label(self) -> &'static str
+    {
+        match self
+        {
             Self::Asia => "Asia",
             Self::America => "America",
             Self::Europe => "Europe",
@@ -78,7 +89,8 @@ impl GenshinRegion {
 /// Functional role inferred for a remote endpoint contacted by Genshin Impact.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
-pub enum EndpointRole {
+pub enum EndpointRole
+{
     GameplayKcp,
     DispatchOrGate,
     CdnOrAssets,
@@ -89,7 +101,8 @@ pub enum EndpointRole {
 /// Availability status of real-time Windows ETW UDP flow capture.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum CaptureModeStatus {
+pub enum CaptureModeStatus
+{
     Active,
     ElevationRequired,
     Unavailable,
@@ -98,7 +111,8 @@ pub enum CaptureModeStatus {
 /// Detailed status for the ETW UDP capture subsystem.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct UdpCaptureStatus {
+pub struct UdpCaptureStatus
+{
     pub mode: CaptureModeStatus,
     pub detail: String,
 }
@@ -106,7 +120,8 @@ pub struct UdpCaptureStatus {
 /// Geographic, cloud datacenter, and ASN metadata for a remote server IP.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct GeoMetadata {
+pub struct GeoMetadata
+{
     pub region: GenshinRegion,
     pub country_code: Option<String>,
     pub city: Option<String>,
@@ -119,7 +134,8 @@ pub struct GeoMetadata {
 /// Enriched UDP flow or TCP socket owned by the active Genshin Impact process.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct DiscoveredEndpoint {
+pub struct DiscoveredEndpoint
+{
     pub protocol: TransportProtocol,
     pub role: EndpointRole,
     pub local_addr: String,
@@ -138,11 +154,117 @@ pub struct DiscoveredEndpoint {
 /// Complete Day 2 snapshot combining process radar with active server discovery.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct ServerLocatorSnapshot {
+pub struct ServerLocatorSnapshot
+{
     pub radar: RadarSnapshot,
     pub active_game_server: Option<DiscoveredEndpoint>,
     pub udp_flows: Vec<DiscoveredEndpoint>,
     pub tcp_connections: Vec<DiscoveredEndpoint>,
     pub udp_capture: UdpCaptureStatus,
     pub resolved_at_unix_ms: u64,
+}
+
+/// Overall server connection health evaluated from RTT, jitter, and packet loss.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerHealthStatus
+{
+    Green,
+    Yellow,
+    Red,
+    Unknown,
+}
+
+impl ServerHealthStatus
+{
+    pub fn label(self) -> &'static str
+    {
+        match self
+        {
+            Self::Green => "Healthy",
+            Self::Yellow => "Degraded",
+            Self::Red => "Critical",
+            Self::Unknown => "Idle",
+        }
+    }
+}
+
+/// Transport mechanism used for a latency measurement probe.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeMethod
+{
+    Icmp,
+    TcpConnect,
+    None,
+}
+
+/// Single RTT sample in the rolling ping history window.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PingSample
+{
+    pub timestamp_unix_ms: u64,
+    pub rtt_ms: Option<f64>,
+    pub method: ProbeMethod,
+}
+
+/// Aggregated latency, jitter, packet loss, and health status for the active target.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LatencyMetricsSnapshot
+{
+    pub target_ip: Option<String>,
+    pub target_label: Option<String>,
+    pub is_custom_target: bool,
+    pub current_rtt_ms: Option<f64>,
+    pub avg_rtt_ms: Option<f64>,
+    pub min_rtt_ms: Option<f64>,
+    pub max_rtt_ms: Option<f64>,
+    pub jitter_ms: Option<f64>,
+    pub packet_loss_pct: f64,
+    pub samples_sent: usize,
+    pub health: ServerHealthStatus,
+    pub health_reason: String,
+    pub recent_samples: Vec<PingSample>,
+}
+
+/// Single router hop observed during an MTR-style hop-by-hop traceroute.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TracerouteHop
+{
+    pub hop_number: u8,
+    pub hop_ip: Option<String>,
+    pub avg_rtt_ms: Option<f64>,
+    pub min_rtt_ms: Option<f64>,
+    pub max_rtt_ms: Option<f64>,
+    pub loss_pct: f64,
+    pub delta_ms: Option<f64>,
+    pub is_destination: bool,
+    pub is_bottleneck: bool,
+}
+
+/// Complete hop-by-hop route report for a target server IP.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TracerouteReport
+{
+    pub target_ip: String,
+    pub completed_at_unix_ms: u64,
+    pub reached_destination: bool,
+    pub total_hops: usize,
+    pub bottleneck_summary: String,
+    pub hops: Vec<TracerouteHop>,
+}
+
+/// Combined Day 3 snapshot pushed to the desktop UI and system tray.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsSnapshot
+{
+    pub locator: ServerLocatorSnapshot,
+    pub latency: LatencyMetricsSnapshot,
+    pub traceroute: Option<TracerouteReport>,
+    pub traceroute_running: bool,
 }

@@ -1,28 +1,40 @@
 import { AlertTriangle, Globe, Server, Wifi } from "lucide-react";
-import type { DiscoveredEndpoint, UdpCaptureStatus } from "../types/leyline";
+import type {
+  DiscoveredEndpoint,
+  ServerHealthStatus,
+  UdpCaptureStatus,
+} from "../types/leyline";
 import { formatBytes, formatRegion, formatRole } from "../utils/format";
+import { ServerHealthBadge } from "./ServerHealthBadge";
 
-interface ActiveServerCardProps {
+interface ActiveServerCardProps
+{
   server: DiscoveredEndpoint | null;
   udpCapture: UdpCaptureStatus | null;
   gameDetected: boolean;
+  health: ServerHealthStatus;
+  healthReason?: string;
 }
 
 export function ActiveServerCard({
   server,
   udpCapture,
   gameDetected,
-}: ActiveServerCardProps) {
+  health,
+  healthReason,
+}: ActiveServerCardProps)
+{
   const needsElevation = udpCapture?.mode === "elevation_required";
 
   return (
     <section className="rounded-2xl bg-slate-900/70 border border-slate-800/90 p-5 shadow-xl">
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 mb-4">
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-2.5 flex-wrap">
           <Server className="h-4 w-4 text-cyan-400" />
           <h3 className="text-sm font-semibold text-white">
             Active Gameplay Server (UDP / KCP)
           </h3>
+          {server && <ServerHealthBadge health={health} reason={healthReason} />}
         </div>
 
         {udpCapture && (

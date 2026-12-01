@@ -1,14 +1,16 @@
 use std::net::IpAddr;
 
 use leyline_shared::{
-    EndpointRole, GeoMetadata, RadarSnapshot, TransportProtocol, UdpCaptureStatus,
+    EndpointRole, GeoMetadata, ProbeMethod, RadarSnapshot, TracerouteReport, TransportProtocol,
+    UdpCaptureStatus,
 };
 
 use crate::error::EngineError;
 
 /// Raw TCP socket entry read from the operating system socket table.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RawTcpSocket {
+pub struct RawTcpSocket
+{
     pub pid: u32,
     pub local_addr: IpAddr,
     pub local_port: u16,
@@ -19,7 +21,8 @@ pub struct RawTcpSocket {
 
 /// Aggregated UDP flow statistics observed for a process.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RawUdpFlow {
+pub struct RawUdpFlow
+{
     pub pid: u32,
     pub local_addr: IpAddr,
     pub local_port: u16,
@@ -34,29 +37,34 @@ pub struct RawUdpFlow {
 
 /// Output of classifying a remote endpoint's functional role and region metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClassifiedEndpoint {
+pub struct ClassifiedEndpoint
+{
     pub role: EndpointRole,
     pub geo: GeoMetadata,
 }
 
 /// Abstraction for discovering running Genshin Impact client processes (DIP/ISP).
-pub trait ProcessScanner: Send {
+pub trait ProcessScanner: Send
+{
     fn scan(&mut self) -> RadarSnapshot;
 }
 
 /// Abstraction for enumerating TCP sockets owned by a specific PID (DIP/ISP).
-pub trait TcpSocketInspector: Send + Sync {
+pub trait TcpSocketInspector: Send + Sync
+{
     fn list_pid_sockets(&self, pid: u32) -> Result<Vec<RawTcpSocket>, EngineError>;
 }
 
 /// Abstraction for tracking active UDP flows per PID in real time (DIP/ISP).
-pub trait UdpFlowTracker: Send + Sync {
+pub trait UdpFlowTracker: Send + Sync
+{
     fn status(&self) -> UdpCaptureStatus;
     fn active_flows_for_pid(&self, pid: u32, now_unix_ms: u64) -> Vec<RawUdpFlow>;
 }
 
 /// Abstraction for classifying endpoint role and geographic/datacenter region (DIP/OCP).
-pub trait EndpointClassifier: Send + Sync {
+pub trait EndpointClassifier: Send + Sync
+{
     fn classify(
         &self,
         remote_addr: IpAddr,
@@ -65,4 +73,48 @@ pub trait EndpointClassifier: Send + Sync {
         packets_tx: u64,
         packets_rx: u64,
     ) -> ClassifiedEndpoint;
+}
+
+/// Result of a single ICMP or TCP connect latency probe.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProbeOutcome
+{
+    Reached
+    {
+        responder: IpAddr,
+        rtt_ms: f64,
+        method: ProbeMethod,
+    },
+    HopExpired
+    {
+        responder: IpAddr,
+        rtt_ms: f64,
+    },
+    TimedOut,
+}
+
+/// Strategy for executing a single latency probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeStrategy
+{
+    /// Send ICMP Echo (with optional TCP port fallback if ICMP times out).
+    Icmp
+    {
+        ttl: Option<u8>,
+        tcp_fallback_port: Option<u16>,
+    },
+    /// Probe TCP handshake directly without waiting for ICMP timeout.
+    TcpOnly { port: u16 },
+}
+
+/// Abstraction for measuring round-trip latency and TTL-limited hops (DIP/ISP).
+pub trait LatencyProber: Send + Sync
+{
+    fn probe(&self, target: IpAddr, timeout_ms: u32, strategy: ProbeStrategy) -> ProbeOutcome;
+}
+
+/// Abstraction for executing a hop-by-hop route trace (DIP/ISP).
+pub trait RouteTracer: Send + Sync
+{
+    fn trace_route(&self, target: IpAddr, max_hops: u8) -> TracerouteReport;
 }
