@@ -1,5 +1,6 @@
 pub mod diagnostics_coordinator;
 pub mod diagnostics_tracker;
+pub mod dns_bench;
 pub mod error;
 pub mod icmp_prober;
 pub mod process_radar;
@@ -9,6 +10,7 @@ pub mod tcp_inspector;
 pub mod traceroute;
 pub mod traits;
 pub mod udp_etw;
+pub mod windows_qos;
 
 pub(crate) fn current_unix_ms() -> u64
 {
@@ -26,6 +28,10 @@ pub(crate) fn round1(value: f64) -> f64
 
 pub use diagnostics_coordinator::DiagnosticsCoordinator;
 pub use diagnostics_tracker::{compute_jitter_ms, evaluate_server_health, PingHistoryTracker};
+pub use dns_bench::{
+    default_dispatch_target_for_region, flush_windows_dns_cache, validate_dns_domain,
+    UdpDnsBenchmarker, DEFAULT_DISPATCH_DOMAIN, DEFAULT_DISPATCH_REGION_LABEL,
+};
 pub use error::EngineError;
 pub use icmp_prober::WindowsIcmpProber;
 pub use process_radar::{is_process_elevated, ProcessRadar};
@@ -36,7 +42,11 @@ pub use server_locator::ServerLocator;
 pub use tcp_inspector::WindowsTcpInspector;
 pub use traceroute::{build_traceroute_report, IcmpRouteTracer};
 pub use traits::{
-    ClassifiedEndpoint, EndpointClassifier, LatencyProber, ProbeOutcome, ProbeStrategy,
-    ProcessScanner, RawTcpSocket, RawUdpFlow, RouteTracer, TcpSocketInspector, UdpFlowTracker,
+    ClassifiedEndpoint, DispatchDnsBenchmarker, EndpointClassifier, LatencyProber, ProbeOutcome,
+    ProbeStrategy, ProcessScanner, QosPolicyController, RawTcpSocket, RawUdpFlow, RouteTracer,
+    TcpSocketInspector, UdpFlowTracker,
 };
 pub use udp_etw::{EtwUdpMonitor, UdpFlowAggregator, UdpPacketSample};
+pub use windows_qos::{
+    dscp_class_label, validate_dscp_value, WindowsQosManager, DEFAULT_GAMING_DSCP,
+};

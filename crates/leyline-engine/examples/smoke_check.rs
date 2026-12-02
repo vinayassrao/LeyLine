@@ -48,4 +48,11 @@ fn main()
         snapshot.latency.health,
         snapshot.latency.health_reason
     );
+    println!(
+        "[smoke] qos_supported={} qos_enabled={} dscp={} detail=\"{}\"",
+        snapshot.qos.supported,
+        snapshot.qos.enabled,
+        snapshot.qos.dscp_value,
+        snapshot.qos.detail
+    );
 }

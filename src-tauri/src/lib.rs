@@ -2,7 +2,9 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use leyline_engine::DiagnosticsCoordinator;
+use leyline_engine::{
+    flush_windows_dns_cache, DiagnosticsCoordinator, DEFAULT_GAMING_DSCP,
+};
 use leyline_shared::{DiagnosticsSnapshot, ServerHealthStatus};
 use tauri::{
     menu::{Menu, MenuItem},
@@ -80,6 +82,64 @@ fn trigger_traceroute(state: State<'_, AppState>, ip: Option<String>) -> Result<
         .lock()
         .map_err(|_| "Failed to acquire diagnostics coordinator lock".to_string())?;
     guard.trigger_traceroute(parsed_ip)
+}
+
+#[tauri::command]
+fn enable_qos_policy(
+    state: State<'_, AppState>,
+    dscp_value: Option<u8>,
+) -> Result<DiagnosticsSnapshot, String>
+{
+    let mut guard = state
+        .coordinator
+        .lock()
+        .map_err(|_| "Failed to acquire diagnostics coordinator lock".to_string())?;
+    guard
+        .enable_qos(dscp_value.unwrap_or(DEFAULT_GAMING_DSCP))
+        .map_err(|e| e.to_string())?;
+    Ok(guard.tick())
+}
+
+#[tauri::command]
+fn disable_qos_policy(state: State<'_, AppState>) -> Result<DiagnosticsSnapshot, String>
+{
+    let mut guard = state
+        .coordinator
+        .lock()
+        .map_err(|_| "Failed to acquire diagnostics coordinator lock".to_string())?;
+    guard.disable_qos().map_err(|e| e.to_string())?;
+    Ok(guard.tick())
+}
+
+#[tauri::command]
+fn refresh_qos_status(state: State<'_, AppState>) -> Result<DiagnosticsSnapshot, String>
+{
+    let mut guard = state
+        .coordinator
+        .lock()
+        .map_err(|_| "Failed to acquire diagnostics coordinator lock".to_string())?;
+    let _ = guard.refresh_qos_status();
+    Ok(guard.tick())
+}
+
+#[tauri::command]
+fn trigger_dns_benchmark(
+    state: State<'_, AppState>,
+    domain: Option<String>,
+    region_label: Option<String>,
+) -> Result<(), String>
+{
+    let guard = state
+        .coordinator
+        .lock()
+        .map_err(|_| "Failed to acquire diagnostics coordinator lock".to_string())?;
+    guard.trigger_dns_benchmark(domain, region_label)
+}
+
+#[tauri::command]
+fn flush_dns_cache() -> Result<String, String>
+{
+    flush_windows_dns_cache().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -231,6 +291,11 @@ pub fn run()
             get_diagnostics_snapshot,
             set_custom_probe_target,
             trigger_traceroute,
+            enable_qos_policy,
+            disable_qos_policy,
+            refresh_qos_status,
+            trigger_dns_benchmark,
+            flush_dns_cache,
             minimize_to_tray
         ])
         .run(tauri::generate_context!())

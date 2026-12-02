@@ -135,10 +135,49 @@ export interface TracerouteReport
   hops: TracerouteHop[];
 }
 
+export interface QosPolicyStatus
+{
+  supported: boolean;
+  isElevated: boolean;
+  enabled: boolean;
+  dscpValue: number;
+  activePolicies: string[];
+  detail: string;
+  lastCheckedUnixMs: number;
+}
+
+export interface DnsResolverResult
+{
+  resolverName: string;
+  resolverIp: string;
+  isSystemDefault: boolean;
+  avgRttMs: number | null;
+  minRttMs: number | null;
+  maxRttMs: number | null;
+  successCount: number;
+  queryCount: number;
+  resolvedIps: string[];
+  isFastest: boolean;
+  status: string;
+}
+
+export interface DnsBenchmarkReport
+{
+  domain: string;
+  regionLabel: string;
+  completedAtUnixMs: number;
+  fastestResolver: string | null;
+  summary: string;
+  results: DnsResolverResult[];
+}
+
 export interface DiagnosticsSnapshot
 {
   locator: ServerLocatorSnapshot;
   latency: LatencyMetricsSnapshot;
   traceroute: TracerouteReport | null;
   tracerouteRunning: boolean;
+  qos: QosPolicyStatus;
+  dnsBenchmark: DnsBenchmarkReport | null;
+  dnsBenchmarkRunning: boolean;
 }

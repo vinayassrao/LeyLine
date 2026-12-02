@@ -47,7 +47,7 @@ export function HeaderBar({
               Leyline
             </h1>
             <span className="text-[11px] font-medium uppercase tracking-wider px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/25">
-              Day 3 · Ping &amp; Route Radar
+              Day 4 · QoS &amp; Dispatch DNS
             </span>
           </div>
           <p className="text-xs text-slate-400">

@@ -3,16 +3,24 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
 use leyline_shared::{
-    DiagnosticsSnapshot, DiscoveredEndpoint, ProbeMethod, ServerLocatorSnapshot, TracerouteReport,
-    TransportProtocol,
+    DiagnosticsSnapshot, DiscoveredEndpoint, DnsBenchmarkReport, GenshinRegion, ProbeMethod,
+    QosPolicyStatus, ServerLocatorSnapshot, TracerouteReport, TransportProtocol,
 };
 
 use crate::current_unix_ms;
 use crate::diagnostics_tracker::{make_sample, PingHistoryTracker, ProbeTarget};
+use crate::dns_bench::{
+    default_dispatch_target_for_region, validate_dns_domain, UdpDnsBenchmarker,
+};
+use crate::error::EngineError;
 use crate::icmp_prober::WindowsIcmpProber;
 use crate::server_locator::ServerLocator;
 use crate::traceroute::IcmpRouteTracer;
-use crate::traits::{LatencyProber, ProbeOutcome, ProbeStrategy, RouteTracer};
+use crate::traits::{
+    DispatchDnsBenchmarker, LatencyProber, ProbeOutcome, ProbeStrategy, QosPolicyController,
+    RouteTracer,
+};
+use crate::windows_qos::WindowsQosManager;
 
 const PING_TIMEOUT_MS: u32 = 1500;
 const DEFAULT_TRACE_MAX_HOPS: u8 = 24;
@@ -23,6 +31,13 @@ struct TraceWorkerState
 {
     reports: HashMap<IpAddr, TracerouteReport>,
     running_ip: Option<IpAddr>,
+}
+
+#[derive(Debug, Default)]
+struct DnsWorkerState
+{
+    report: Option<DnsBenchmarkReport>,
+    running: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -59,16 +74,21 @@ impl FallbackProbe
     }
 }
 
-/// Dependency-inverted Day 3 coordinator combining server discovery, 1Hz latency probing,
-/// Green/Yellow/Red health evaluation, and cached/on-demand hop-by-hop traceroutes.
+/// Dependency-inverted Day 4 coordinator combining server discovery, 1Hz latency probing,
+/// Green/Yellow/Red health evaluation, traceroutes, Windows QoS/DSCP control, and dispatch DNS benchmarks.
 pub struct DiagnosticsCoordinator
 {
     locator: ServerLocator,
     prober: Arc<dyn LatencyProber>,
     tracer: Arc<dyn RouteTracer>,
+    qos: Arc<dyn QosPolicyController>,
+    dns_bench: Arc<dyn DispatchDnsBenchmarker>,
     tracker: PingHistoryTracker,
     custom_target: Option<ProbeTarget>,
     trace_state: Arc<Mutex<TraceWorkerState>>,
+    dns_state: Arc<Mutex<DnsWorkerState>>,
+    qos_status: QosPolicyStatus,
+    last_active_region: GenshinRegion,
     last_auto_traced_ip: Option<IpAddr>,
     edge_fallback: Option<FallbackProbe>,
     consecutive_direct_timeouts: usize,
@@ -80,16 +100,24 @@ impl DiagnosticsCoordinator
         locator: ServerLocator,
         prober: Arc<dyn LatencyProber>,
         tracer: Arc<dyn RouteTracer>,
+        qos: Arc<dyn QosPolicyController>,
+        dns_bench: Arc<dyn DispatchDnsBenchmarker>,
     ) -> Self
     {
+        let initial_qos = qos.inspect_status();
         Self
         {
             locator,
             prober,
             tracer,
+            qos,
+            dns_bench,
             tracker: PingHistoryTracker::new(),
             custom_target: None,
             trace_state: Arc::new(Mutex::new(TraceWorkerState::default())),
+            dns_state: Arc::new(Mutex::new(DnsWorkerState::default())),
+            qos_status: initial_qos,
+            last_active_region: GenshinRegion::Unknown,
             last_auto_traced_ip: None,
             edge_fallback: None,
             consecutive_direct_timeouts: 0,
@@ -100,7 +128,93 @@ impl DiagnosticsCoordinator
     {
         let prober: Arc<dyn LatencyProber> = Arc::new(WindowsIcmpProber::new());
         let tracer: Arc<dyn RouteTracer> = Arc::new(IcmpRouteTracer::new(Arc::clone(&prober)));
-        Self::new(ServerLocator::windows_default(), prober, tracer)
+        let qos: Arc<dyn QosPolicyController> = Arc::new(WindowsQosManager::new());
+        let dns_bench: Arc<dyn DispatchDnsBenchmarker> = Arc::new(UdpDnsBenchmarker::new());
+        Self::new(
+            ServerLocator::windows_default(),
+            prober,
+            tracer,
+            qos,
+            dns_bench,
+        )
+    }
+
+    /// Applies OS-layer Windows QoS / DSCP priority rules for Genshin Impact executables.
+    pub fn enable_qos(&mut self, dscp_value: u8) -> Result<QosPolicyStatus, EngineError>
+    {
+        let next = self.qos.apply_policy(dscp_value)?;
+        self.qos_status = next.clone();
+        Ok(next)
+    }
+
+    /// Removes Leyline's OS-layer Windows QoS / DSCP policies cleanly.
+    pub fn disable_qos(&mut self) -> Result<QosPolicyStatus, EngineError>
+    {
+        let next = self.qos.remove_policy()?;
+        self.qos_status = next.clone();
+        Ok(next)
+    }
+
+    /// Refreshes cached QoS policy state from Windows `NetQosPolicy`.
+    pub fn refresh_qos_status(&mut self) -> QosPolicyStatus
+    {
+        self.qos_status = self.qos.inspect_status();
+        self.qos_status.clone()
+    }
+
+    /// Launches a background DNS benchmark against the given (or region-matched) HoYoverse dispatch host.
+    pub fn trigger_dns_benchmark(
+        &self,
+        domain: Option<String>,
+        region_label: Option<String>,
+    ) -> Result<(), String>
+    {
+        let (default_domain, default_region) =
+            default_dispatch_target_for_region(self.last_active_region);
+
+        let target_domain = domain
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default_domain.to_string());
+        let clean_domain = validate_dns_domain(&target_domain).map_err(|e| e.to_string())?;
+        let clean_region = region_label
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default_region.to_string());
+
+        let Ok(mut state) = self.dns_state.lock() else
+        {
+            return Err("Failed to acquire DNS benchmark state lock".to_string());
+        };
+        if state.running
+        {
+            return Ok(());
+        }
+        state.running = true;
+        drop(state);
+
+        let bench = Arc::clone(&self.dns_bench);
+        let dns_state = Arc::clone(&self.dns_state);
+        std::thread::spawn(move ||
+        {
+            let report = bench.benchmark(&clean_domain, &clean_region);
+            if let Ok(mut guard) = dns_state.lock()
+            {
+                guard.report = Some(report);
+                guard.running = false;
+            }
+        });
+
+        Ok(())
+    }
+
+    fn read_dns_state(&self) -> (Option<DnsBenchmarkReport>, bool)
+    {
+        let Ok(guard) = self.dns_state.lock() else
+        {
+            return (None, false);
+        };
+        (guard.report.clone(), guard.running)
     }
 
     /// Sets or clears a user-specified target IP (for testing without Genshin running).
@@ -136,6 +250,11 @@ impl DiagnosticsCoordinator
     pub fn tick(&mut self) -> DiagnosticsSnapshot
     {
         let locator_snapshot = self.locator.locate();
+        self.last_active_region = locator_snapshot
+            .active_game_server
+            .as_ref()
+            .map(|ep| ep.geo.region)
+            .unwrap_or(GenshinRegion::Unknown);
         let primary_target = self.select_probe_target(&locator_snapshot);
         let probe_target = self.resolve_effective_target(primary_target.clone());
         self.tracker.sync_target(probe_target.clone());
@@ -190,6 +309,7 @@ impl DiagnosticsCoordinator
         let latency = self.tracker.snapshot();
         let (traceroute, traceroute_running) =
             self.read_trace_for_target(primary_target.as_ref().or(probe_target.as_ref()));
+        let (dns_benchmark, dns_benchmark_running) = self.read_dns_state();
 
         DiagnosticsSnapshot
         {
@@ -197,6 +317,9 @@ impl DiagnosticsCoordinator
             latency,
             traceroute,
             traceroute_running,
+            qos: self.qos_status.clone(),
+            dns_benchmark,
+            dns_benchmark_running,
         }
     }
 
@@ -683,6 +806,98 @@ mod tests
         }
     }
 
+    struct MockQosController
+    {
+        elevated: bool,
+    }
+
+    impl MockQosController
+    {
+        fn status(&self, enabled: bool, dscp: u8) -> QosPolicyStatus
+        {
+            QosPolicyStatus
+            {
+                supported: true,
+                is_elevated: self.elevated,
+                enabled,
+                dscp_value: if enabled { dscp } else { 0 },
+                active_policies: if enabled
+                {
+                    vec!["Leyline-GenshinImpact".to_string()]
+                }
+                else
+                {
+                    Vec::new()
+                },
+                detail: if enabled
+                {
+                    format!("Mock DSCP {dscp} active")
+                }
+                else
+                {
+                    "Mock QoS disabled".to_string()
+                },
+                last_checked_unix_ms: 1_700_000_000_000,
+            }
+        }
+    }
+
+    impl QosPolicyController for MockQosController
+    {
+        fn inspect_status(&self) -> QosPolicyStatus
+        {
+            self.status(false, 0)
+        }
+
+        fn apply_policy(&self, dscp_value: u8) -> Result<QosPolicyStatus, EngineError>
+        {
+            if !self.elevated
+            {
+                return Err(EngineError::Platform(
+                    "Administrator privileges required".to_string(),
+                ));
+            }
+            Ok(self.status(true, dscp_value))
+        }
+
+        fn remove_policy(&self) -> Result<QosPolicyStatus, EngineError>
+        {
+            Ok(self.status(false, 0))
+        }
+    }
+
+    struct MockDnsBenchmarker;
+    impl DispatchDnsBenchmarker for MockDnsBenchmarker
+    {
+        fn benchmark(&self, domain: &str, region_label: &str) -> DnsBenchmarkReport
+        {
+            DnsBenchmarkReport
+            {
+                domain: domain.to_string(),
+                region_label: region_label.to_string(),
+                completed_at_unix_ms: 1_700_000_000_000,
+                fastest_resolver: Some("Cloudflare Primary (1.1.1.1)".to_string()),
+                summary: format!("Mock fastest DNS for {domain}"),
+                results: vec![],
+            }
+        }
+    }
+
+    fn make_test_coord(
+        locator: ServerLocator,
+        prober: Arc<dyn LatencyProber>,
+        tracer: Arc<dyn RouteTracer>,
+    ) -> DiagnosticsCoordinator
+    {
+        DiagnosticsCoordinator::new(
+            locator,
+            prober,
+            tracer,
+            Arc::new(MockQosController { elevated: true }),
+            Arc::new(MockDnsBenchmarker),
+        )
+    }
+
     #[test]
     fn coordinator_tracks_detected_server_and_evaluates_green_health()
     {
@@ -695,16 +910,13 @@ mod tests
             Box::new(DefaultEndpointClassifier::offline()),
         );
 
-        let mut coord = DiagnosticsCoordinator::new(
-            locator,
-            Arc::new(FixedProber(38.0)),
-            Arc::new(FixedTracer),
-        );
+        let mut coord = make_test_coord(locator, Arc::new(FixedProber(38.0)), Arc::new(FixedTracer));
 
         let snap = coord.tick();
         assert_eq!(snap.latency.target_ip.as_deref(), Some("47.91.10.50"));
         assert_eq!(snap.latency.current_rtt_ms, Some(38.0));
         assert_eq!(snap.latency.health, ServerHealthStatus::Green);
+        assert!(!snap.qos.enabled);
     }
 
     #[test]
@@ -716,11 +928,8 @@ mod tests
             Box::new(MockUdp(vec![])),
             Box::new(DefaultEndpointClassifier::offline()),
         );
-        let mut coord = DiagnosticsCoordinator::new(
-            locator,
-            Arc::new(FixedProber(112.0)),
-            Arc::new(FixedTracer),
-        );
+        let mut coord =
+            make_test_coord(locator, Arc::new(FixedProber(112.0)), Arc::new(FixedTracer));
 
         coord.set_custom_target(Some((
             IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
@@ -755,7 +964,7 @@ mod tests
             Box::new(DefaultEndpointClassifier::offline()),
         );
 
-        let mut coord = DiagnosticsCoordinator::new(
+        let mut coord = make_test_coord(
             locator,
             Arc::new(CompanionTcpProber
             {
@@ -788,7 +997,7 @@ mod tests
             Box::new(MockUdp(vec![genshin_udp_flow(game_ip)])),
             Box::new(DefaultEndpointClassifier::offline()),
         );
-        let mut coord = DiagnosticsCoordinator::new(
+        let mut coord = make_test_coord(
             locator,
             Arc::new(TtlHopProber
             {
@@ -814,5 +1023,40 @@ mod tests
             .target_label
             .as_deref()
             .is_some_and(|l| l.contains("Edge Hop #12")));
+    }
+
+    #[test]
+    fn coordinator_manages_qos_toggle_and_background_dns_benchmark()
+    {
+        let locator = ServerLocator::new(
+            Box::new(MockRadar(None)),
+            Box::new(MockTcp(vec![])),
+            Box::new(MockUdp(vec![])),
+            Box::new(DefaultEndpointClassifier::offline()),
+        );
+        let mut coord = make_test_coord(locator, Arc::new(FixedProber(25.0)), Arc::new(FixedTracer));
+
+        let applied = coord.enable_qos(46).unwrap();
+        assert!(applied.enabled);
+        assert_eq!(applied.dscp_value, 46);
+
+        coord
+            .trigger_dns_benchmark(
+                Some("osusadispatch.yuanshen.com".to_string()),
+                Some("America Dispatch".to_string()),
+            )
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+
+        let snap = coord.tick();
+        assert!(snap.qos.enabled);
+        assert_eq!(snap.qos.dscp_value, 46);
+        assert_eq!(
+            snap.dns_benchmark.as_ref().map(|r| r.domain.as_str()),
+            Some("osusadispatch.yuanshen.com")
+        );
+
+        let removed = coord.disable_qos().unwrap();
+        assert!(!removed.enabled);
     }
 }

@@ -3,9 +3,11 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ActiveServerCard } from "./components/ActiveServerCard";
 import { ConnectionsTable } from "./components/ConnectionsTable";
+import { DnsBenchmarkCard } from "./components/DnsBenchmarkCard";
 import { HeaderBar } from "./components/HeaderBar";
 import { LatencyMetricsCard } from "./components/LatencyMetricsCard";
 import { ProcessStatusCard } from "./components/ProcessStatusCard";
+import { QosPriorityCard } from "./components/QosPriorityCard";
 import { TracerouteCard } from "./components/TracerouteCard";
 import type { DiagnosticsSnapshot } from "./types/leyline";
 
@@ -14,25 +16,41 @@ export default function App()
   const [snapshot, setSnapshot] = useState<DiagnosticsSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
+  const [qosBusy, setQosBusy] = useState(false);
+  const [dnsFlushMsg, setDnsFlushMsg] = useState<string | null>(null);
+
+  const toErrorMessage = (err: unknown): string =>
+    err instanceof Error ? err.message : String(err);
+
+  const runSnapshotCommand = useCallback(
+    async (command: string, args?: Record<string, unknown>) =>
+    {
+      try
+      {
+        const next = await invoke<DiagnosticsSnapshot>(command, args);
+        setSnapshot(next);
+        setError(null);
+      }
+      catch (err)
+      {
+        setError(toErrorMessage(err));
+      }
+    },
+    []
+  );
 
   const refreshNow = useCallback(async () =>
   {
     setScanning(true);
     try
     {
-      const next = await invoke<DiagnosticsSnapshot>("get_diagnostics_snapshot");
-      setSnapshot(next);
-      setError(null);
-    }
-    catch (err)
-    {
-      setError(err instanceof Error ? err.message : String(err));
+      await runSnapshotCommand("get_diagnostics_snapshot");
     }
     finally
     {
       setScanning(false);
     }
-  }, []);
+  }, [runSnapshotCommand]);
 
   useEffect(() =>
   {
@@ -40,7 +58,7 @@ export default function App()
     const unlistenPromise = listen<DiagnosticsSnapshot>(
       "leyline://diagnostics-snapshot",
       (event) =>
-    {
+      {
         setSnapshot(event.payload);
         setError(null);
       }
@@ -54,20 +72,11 @@ export default function App()
 
   const handleSetCustomTarget = async (ip: string | null) =>
   {
-    try
-    {
-      const next = await invoke<DiagnosticsSnapshot>("set_custom_probe_target", {
-        ip,
-        port: 443,
-        label: ip ? `Test Target (${ip})` : null,
-      });
-      setSnapshot(next);
-      setError(null);
-    }
-    catch (err)
-    {
-      setError(err instanceof Error ? err.message : String(err));
-    }
+    await runSnapshotCommand("set_custom_probe_target", {
+      ip,
+      port: 443,
+      label: ip ? `Test Target (${ip})` : null,
+    });
   };
 
   const handleRunTraceroute = async () =>
@@ -83,7 +92,51 @@ export default function App()
     }
     catch (err)
     {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(toErrorMessage(err));
+    }
+  };
+
+  const handleQosAction = async (
+    command: "enable_qos_policy" | "disable_qos_policy" | "refresh_qos_status",
+    args?: Record<string, unknown>
+  ) =>
+  {
+    setQosBusy(true);
+    try
+    {
+      await runSnapshotCommand(command, args);
+    }
+    finally
+    {
+      setQosBusy(false);
+    }
+  };
+
+  const handleRunDnsBenchmark = async (domain: string, regionLabel: string) =>
+  {
+    setDnsFlushMsg(null);
+    try
+    {
+      await invoke("trigger_dns_benchmark", { domain, regionLabel });
+      void refreshNow();
+    }
+    catch (err)
+    {
+      setError(toErrorMessage(err));
+    }
+  };
+
+  const handleFlushDnsCache = async () =>
+  {
+    try
+    {
+      const result = await invoke<string>("flush_dns_cache");
+      setDnsFlushMsg(result);
+      setError(null);
+    }
+    catch (err)
+    {
+      setError(toErrorMessage(err));
     }
   };
 
@@ -95,11 +148,12 @@ export default function App()
     }
     catch (err)
     {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(toErrorMessage(err));
     }
   };
 
   const locator = snapshot?.locator ?? null;
+  const activeRegion = locator?.activeGameServer?.geo.region ?? "unknown";
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-slate-950 via-[#070d1f] to-slate-950 text-slate-100 p-6 flex flex-col gap-5">
@@ -139,6 +193,27 @@ export default function App()
         running={snapshot?.tracerouteRunning ?? false}
         hasTarget={Boolean(snapshot?.latency.targetIp)}
         onRunTrace={() => void handleRunTraceroute()}
+      />
+
+      <QosPriorityCard
+        qos={snapshot?.qos ?? null}
+        busy={qosBusy}
+        onEnableQos={(dscpValue) =>
+          void handleQosAction("enable_qos_policy", { dscpValue })
+        }
+        onDisableQos={() => void handleQosAction("disable_qos_policy")}
+        onRefreshQos={() => void handleQosAction("refresh_qos_status")}
+      />
+
+      <DnsBenchmarkCard
+        report={snapshot?.dnsBenchmark ?? null}
+        running={snapshot?.dnsBenchmarkRunning ?? false}
+        activeRegion={activeRegion}
+        flushMessage={dnsFlushMsg}
+        onRunBenchmark={(domain, regionLabel) =>
+          void handleRunDnsBenchmark(domain, regionLabel)
+        }
+        onFlushDnsCache={() => void handleFlushDnsCache()}
       />
 
       <ConnectionsTable

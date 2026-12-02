@@ -1,8 +1,8 @@
 use std::net::IpAddr;
 
 use leyline_shared::{
-    EndpointRole, GeoMetadata, ProbeMethod, RadarSnapshot, TracerouteReport, TransportProtocol,
-    UdpCaptureStatus,
+    DnsBenchmarkReport, EndpointRole, GeoMetadata, ProbeMethod, QosPolicyStatus, RadarSnapshot,
+    TracerouteReport, TransportProtocol, UdpCaptureStatus,
 };
 
 use crate::error::EngineError;
@@ -117,4 +117,18 @@ pub trait LatencyProber: Send + Sync
 pub trait RouteTracer: Send + Sync
 {
     fn trace_route(&self, target: IpAddr, max_hops: u8) -> TracerouteReport;
+}
+
+/// Abstraction for managing OS-layer QoS / DSCP priority policies (DIP/ISP).
+pub trait QosPolicyController: Send + Sync
+{
+    fn inspect_status(&self) -> QosPolicyStatus;
+    fn apply_policy(&self, dscp_value: u8) -> Result<QosPolicyStatus, EngineError>;
+    fn remove_policy(&self) -> Result<QosPolicyStatus, EngineError>;
+}
+
+/// Abstraction for benchmarking DNS resolvers against HoYoverse dispatch hosts (DIP/ISP).
+pub trait DispatchDnsBenchmarker: Send + Sync
+{
+    fn benchmark(&self, domain: &str, region_label: &str) -> DnsBenchmarkReport;
 }

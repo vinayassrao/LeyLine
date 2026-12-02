@@ -258,7 +258,7 @@ pub struct TracerouteReport
     pub hops: Vec<TracerouteHop>,
 }
 
-/// Combined Day 3 snapshot pushed to the desktop UI and system tray.
+/// Combined Day 4 snapshot pushed to the desktop UI and system tray.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DiagnosticsSnapshot
@@ -267,4 +267,52 @@ pub struct DiagnosticsSnapshot
     pub latency: LatencyMetricsSnapshot,
     pub traceroute: Option<TracerouteReport>,
     pub traceroute_running: bool,
+    pub qos: QosPolicyStatus,
+    pub dns_benchmark: Option<DnsBenchmarkReport>,
+    pub dns_benchmark_running: bool,
+}
+
+/// Status of Leyline's Windows OS-layer QoS / DSCP packet priority policies.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct QosPolicyStatus
+{
+    pub supported: bool,
+    pub is_elevated: bool,
+    pub enabled: bool,
+    pub dscp_value: u8,
+    pub active_policies: Vec<String>,
+    pub detail: String,
+    pub last_checked_unix_ms: u64,
+}
+
+/// Latency and resolution result for one DNS resolver probing a HoYoverse dispatch host.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DnsResolverResult
+{
+    pub resolver_name: String,
+    pub resolver_ip: String,
+    pub is_system_default: bool,
+    pub avg_rtt_ms: Option<f64>,
+    pub min_rtt_ms: Option<f64>,
+    pub max_rtt_ms: Option<f64>,
+    pub success_count: usize,
+    pub query_count: usize,
+    pub resolved_ips: Vec<String>,
+    pub is_fastest: bool,
+    pub status: String,
+}
+
+/// Completed benchmark comparing DNS resolvers against a HoYoverse dispatch domain.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DnsBenchmarkReport
+{
+    pub domain: String,
+    pub region_label: String,
+    pub completed_at_unix_ms: u64,
+    pub fastest_resolver: Option<String>,
+    pub summary: String,
+    pub results: Vec<DnsResolverResult>,
 }
