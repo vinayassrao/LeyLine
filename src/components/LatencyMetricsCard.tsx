@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Activity, Crosshair, RotateCcw } from "lucide-react";
 import type { LatencyMetricsSnapshot } from "../types/leyline";
-import { LOSS_YELLOW_MAX_PCT } from "../utils/format";
+import { LOSS_YELLOW_MAX_PCT, rttZoneColor } from "../utils/format";
 import { PingSparkline } from "./PingSparkline";
 import { ServerHealthBadge } from "./ServerHealthBadge";
 
@@ -15,16 +15,23 @@ function StatTile({
   label,
   value,
   valueClassName = "text-lg text-white",
+  valueColor,
 }: {
   label: string;
   value: string;
   valueClassName?: string;
+  valueColor?: string;
 })
 {
   return (
     <div className="rounded-xl bg-slate-950/70 border border-slate-800/80 p-3">
       <div className="text-[11px] text-slate-400">{label}</div>
-      <div className={`font-semibold mt-0.5 ${valueClassName}`}>{value}</div>
+      <div
+        className={`font-semibold mt-0.5 ${valueClassName}`}
+        style={valueColor ? { color: valueColor } : undefined}
+      >
+        {value}
+      </div>
     </div>
   );
 }
@@ -125,6 +132,12 @@ export function LatencyMetricsCard({
             latency?.currentRttMs !== undefined
               ? `${latency.currentRttMs.toFixed(1)} ms`
               : "—"
+          }
+          valueColor={
+            latency?.currentRttMs !== null &&
+            latency?.currentRttMs !== undefined
+              ? rttZoneColor(latency.currentRttMs)
+              : undefined
           }
         />
         <StatTile
