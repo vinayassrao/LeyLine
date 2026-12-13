@@ -26,7 +26,7 @@ pnpm tauri dev
 - **Day 2 (Done):** Live game server locator (Windows ETW UDP flow capture + `GetExtendedTcpTable` + region/ASN mapping + NAT64 unwrapping)
 - **Day 3 (Done):** Real-time RTT, jitter, packet loss, hop-by-hop traceroute diagnostics, Companion TCP/TTL fallback & **Server Health Status** indicator (Green / Yellow / Red)
 - **Day 4 (Done):** Local Windows QoS / DSCP priority (`NetQosPolicy`) & uncached RFC 1035 HoYoverse dispatch DNS benchmarking
-- **Day 5:** Anti-cheat-safe `Wintun` Layer-3 virtual adapter, `/32` split-tunneling (`CreateIpForwardEntry2`), `464XLAT` metric precedence & `IP_UNICAST_IF` loop guard
+- **Day 5 (Done):** Anti-cheat-safe `Wintun` Layer-3 virtual adapter, `/32` split-tunneling (`CreateIpForwardEntry2`), `464XLAT` metric precedence & `IP_UNICAST_IF` loop guard
 - **Day 6:** Rust Linux VPS relay server (`ChaCha20-Poly1305` UDP + `recvmmsg`/GSO + `tc cake`) & optional stealth profile (`MASQUE` / `AmneziaWG`-style)
 - **Day 7:** Multi-node route optimizer, Paris-flow relay probing, causal sliding-window FEC (`Tetrys`) & conditional dual-path packet duplication
 - **Day 8:** Auto-boost tray mode, fail-safe route cleanup, full UI overhaul, licensing & third-party compliance (`LICENSE` / EULA + `NOTICE`), and Windows installer

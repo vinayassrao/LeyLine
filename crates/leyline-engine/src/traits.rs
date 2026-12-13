@@ -2,7 +2,7 @@ use std::net::IpAddr;
 
 use leyline_shared::{
     DnsBenchmarkReport, EndpointRole, GeoMetadata, ProbeMethod, QosPolicyStatus, RadarSnapshot,
-    TracerouteReport, TransportProtocol, UdpCaptureStatus,
+    SplitTunnelMode, SplitTunnelStatus, TracerouteReport, TransportProtocol, UdpCaptureStatus,
 };
 
 use crate::error::EngineError;
@@ -131,4 +131,23 @@ pub trait QosPolicyController: Send + Sync
 pub trait DispatchDnsBenchmarker: Send + Sync
 {
     fn benchmark(&self, domain: &str, region_label: &str) -> DnsBenchmarkReport;
+}
+
+/// Pluggable Layer-3 packet processor for packets captured from Wintun (OCP/DIP seam for Day 6 relay).
+pub trait TunnelPacketForwarder: Send + Sync
+{
+    /// Processes an outbound IPv4/IPv6 packet read from Wintun and optionally returns an inbound reply packet.
+    fn handle_outbound_ip_packet(&self, packet: &[u8]) -> Option<Vec<u8>>;
+}
+
+/// Abstraction for managing the Wintun Layer-3 virtual adapter and `/32` host split-tunnel routes (DIP/ISP).
+pub trait SplitTunnelController: Send + Sync
+{
+    fn status(&self, candidate_game_ip: Option<IpAddr>) -> SplitTunnelStatus;
+    fn start_tunnel(
+        &self,
+        target_ip: IpAddr,
+        mode: SplitTunnelMode,
+    ) -> Result<SplitTunnelStatus, EngineError>;
+    fn stop_tunnel(&self) -> Result<SplitTunnelStatus, EngineError>;
 }

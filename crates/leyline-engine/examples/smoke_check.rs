@@ -55,4 +55,12 @@ fn main()
         snapshot.qos.dscp_value,
         snapshot.qos.detail
     );
+    println!(
+        "[smoke] wintun_available={} tunnel_active={} clat={} unicast_if={} egress=\"{}\"",
+        snapshot.split_tunnel.driver_available,
+        snapshot.split_tunnel.active,
+        snapshot.split_tunnel.egress_guard.clat_detected,
+        snapshot.split_tunnel.egress_guard.unicast_if_bound,
+        snapshot.split_tunnel.egress_guard.detail
+    );
 }

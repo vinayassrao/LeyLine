@@ -171,6 +171,47 @@ export interface DnsBenchmarkReport
   results: DnsResolverResult[];
 }
 
+export type SplitTunnelMode = "verify_loopback" | "custom_route";
+
+export interface ActiveSplitRoute
+{
+  destinationIp: string;
+  prefixLen: number;
+  interfaceLuid: number;
+  interfaceIndex: number;
+  metric: number;
+}
+
+export interface EgressGuardStatus
+{
+  physicalIfIndex: number | null;
+  physicalAdapterName: string | null;
+  clatDetected: boolean;
+  unicastIfBound: boolean;
+  detail: string;
+}
+
+export interface SplitTunnelStatus
+{
+  driverAvailable: boolean;
+  isElevated: boolean;
+  active: boolean;
+  mode: SplitTunnelMode;
+  adapterName: string;
+  tunnelIp: string | null;
+  mtu: number;
+  interfaceMetric: number;
+  activeRoutes: ActiveSplitRoute[];
+  candidateGameIp: string | null;
+  egressGuard: EgressGuardStatus;
+  packetsRx: number;
+  packetsTx: number;
+  bytesRx: number;
+  bytesTx: number;
+  detail: string;
+  updatedAtUnixMs: number;
+}
+
 export interface DiagnosticsSnapshot
 {
   locator: ServerLocatorSnapshot;
@@ -180,4 +221,5 @@ export interface DiagnosticsSnapshot
   qos: QosPolicyStatus;
   dnsBenchmark: DnsBenchmarkReport | null;
   dnsBenchmarkRunning: boolean;
+  splitTunnel: SplitTunnelStatus;
 }

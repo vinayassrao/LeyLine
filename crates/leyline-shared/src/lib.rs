@@ -258,7 +258,7 @@ pub struct TracerouteReport
     pub hops: Vec<TracerouteHop>,
 }
 
-/// Combined Day 4 snapshot pushed to the desktop UI and system tray.
+/// Combined Day 5 snapshot pushed to the desktop UI and system tray.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DiagnosticsSnapshot
@@ -270,6 +270,66 @@ pub struct DiagnosticsSnapshot
     pub qos: QosPolicyStatus,
     pub dns_benchmark: Option<DnsBenchmarkReport>,
     pub dns_benchmark_running: bool,
+    pub split_tunnel: SplitTunnelStatus,
+}
+
+/// Operating mode for Leyline's Wintun Layer-3 split-tunnel adapter.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitTunnelMode
+{
+    /// Routes a safe test `/32` IP (`198.18.0.254`) into Wintun and echoes ICMP in userspace.
+    VerifyLoopback,
+    /// Routes a user-selected `/32` destination IP into Wintun (ready for Day 6 relay transport).
+    CustomRoute,
+}
+
+/// Single `/32` (or `/128`) host route injected into the Windows IP forwarding table.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveSplitRoute
+{
+    pub destination_ip: String,
+    pub prefix_len: u8,
+    pub interface_luid: u64,
+    pub interface_index: u32,
+    pub metric: u32,
+}
+
+/// Physical NIC binding and Windows `464XLAT (CLAT)` detection status preventing routing loops.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EgressGuardStatus
+{
+    pub physical_if_index: Option<u32>,
+    pub physical_adapter_name: Option<String>,
+    pub clat_detected: bool,
+    pub unicast_if_bound: bool,
+    pub detail: String,
+}
+
+/// Live state and packet telemetry for the Day 5 Wintun Layer-3 split-tunnel engine.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitTunnelStatus
+{
+    pub driver_available: bool,
+    pub is_elevated: bool,
+    pub active: bool,
+    pub mode: SplitTunnelMode,
+    pub adapter_name: String,
+    pub tunnel_ip: Option<String>,
+    pub mtu: u32,
+    pub interface_metric: u32,
+    pub active_routes: Vec<ActiveSplitRoute>,
+    pub candidate_game_ip: Option<String>,
+    pub egress_guard: EgressGuardStatus,
+    pub packets_rx: u64,
+    pub packets_tx: u64,
+    pub bytes_rx: u64,
+    pub bytes_tx: u64,
+    pub detail: String,
+    pub updated_at_unix_ms: u64,
 }
 
 /// Status of Leyline's Windows OS-layer QoS / DSCP packet priority policies.

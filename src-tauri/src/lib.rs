@@ -5,7 +5,7 @@ use std::time::Duration;
 use leyline_engine::{
     flush_windows_dns_cache, DiagnosticsCoordinator, DEFAULT_GAMING_DSCP,
 };
-use leyline_shared::{DiagnosticsSnapshot, ServerHealthStatus};
+use leyline_shared::{DiagnosticsSnapshot, ServerHealthStatus, SplitTunnelMode};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -143,6 +143,47 @@ fn flush_dns_cache() -> Result<String, String>
 }
 
 #[tauri::command]
+fn enable_split_tunnel(
+    state: State<'_, AppState>,
+    target_ip: Option<String>,
+    mode: Option<SplitTunnelMode>,
+) -> Result<DiagnosticsSnapshot, String>
+{
+    let parsed_ip = parse_optional_ip(target_ip, "split-tunnel target")?;
+    let selected_mode = mode.unwrap_or(SplitTunnelMode::VerifyLoopback);
+
+    let mut guard = state
+        .coordinator
+        .lock()
+        .map_err(|_| "Failed to acquire diagnostics coordinator lock".to_string())?;
+    guard
+        .enable_split_tunnel(parsed_ip, selected_mode)
+        .map_err(|e| e.to_string())?;
+    Ok(guard.tick())
+}
+
+#[tauri::command]
+fn disable_split_tunnel(state: State<'_, AppState>) -> Result<DiagnosticsSnapshot, String>
+{
+    let mut guard = state
+        .coordinator
+        .lock()
+        .map_err(|_| "Failed to acquire diagnostics coordinator lock".to_string())?;
+    guard.disable_split_tunnel().map_err(|e| e.to_string())?;
+    Ok(guard.tick())
+}
+
+#[tauri::command]
+fn test_split_tunnel_loopback(state: State<'_, AppState>) -> Result<String, String>
+{
+    let guard = state
+        .coordinator
+        .lock()
+        .map_err(|_| "Failed to acquire diagnostics coordinator lock".to_string())?;
+    guard.verify_split_tunnel_loopback()
+}
+
+#[tauri::command]
 fn minimize_to_tray(app: AppHandle) -> Result<(), String>
 {
     if let Some(window) = app.get_webview_window("main")
@@ -175,7 +216,17 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()>
         .on_menu_event(|app, event| match event.id.as_ref()
         {
             "open" => show_main_window(app),
-            "quit" => app.exit(0),
+            "quit" =>
+            {
+                if let Some(state) = app.try_state::<AppState>()
+                {
+                    if let Ok(guard) = state.coordinator.lock()
+                    {
+                        let _ = guard.disable_split_tunnel();
+                    }
+                }
+                app.exit(0);
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event|
@@ -296,8 +347,24 @@ pub fn run()
             refresh_qos_status,
             trigger_dns_benchmark,
             flush_dns_cache,
+            enable_split_tunnel,
+            disable_split_tunnel,
+            test_split_tunnel_loopback,
             minimize_to_tray
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Leyline desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building Leyline desktop application")
+        .run(|app_handle, event|
+        {
+            if matches!(event, tauri::RunEvent::Exit)
+            {
+                if let Some(state) = app_handle.try_state::<AppState>()
+                {
+                    if let Ok(guard) = state.coordinator.lock()
+                    {
+                        let _ = guard.disable_split_tunnel();
+                    }
+                }
+            }
+        });
 }

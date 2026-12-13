@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use leyline_shared::{
     DiagnosticsSnapshot, DiscoveredEndpoint, DnsBenchmarkReport, GenshinRegion, ProbeMethod,
-    QosPolicyStatus, ServerLocatorSnapshot, TracerouteReport, TransportProtocol,
+    QosPolicyStatus, ServerLocatorSnapshot, SplitTunnelMode, SplitTunnelStatus, TracerouteReport,
+    TransportProtocol,
 };
 
 use crate::current_unix_ms;
@@ -14,11 +15,13 @@ use crate::dns_bench::{
 };
 use crate::error::EngineError;
 use crate::icmp_prober::WindowsIcmpProber;
+use crate::route_manager::LOOPBACK_VERIFY_TARGET_IPV4;
 use crate::server_locator::ServerLocator;
+use crate::split_tunnel::WindowsSplitTunnelController;
 use crate::traceroute::IcmpRouteTracer;
 use crate::traits::{
     DispatchDnsBenchmarker, LatencyProber, ProbeOutcome, ProbeStrategy, QosPolicyController,
-    RouteTracer,
+    RouteTracer, SplitTunnelController,
 };
 use crate::windows_qos::WindowsQosManager;
 
@@ -74,8 +77,9 @@ impl FallbackProbe
     }
 }
 
-/// Dependency-inverted Day 4 coordinator combining server discovery, 1Hz latency probing,
-/// Green/Yellow/Red health evaluation, traceroutes, Windows QoS/DSCP control, and dispatch DNS benchmarks.
+/// Dependency-inverted Day 5 coordinator combining server discovery, 1Hz latency probing,
+/// Green/Yellow/Red health evaluation, traceroutes, Windows QoS/DSCP, dispatch DNS benchmarks,
+/// and Wintun Layer-3 `/32` split-tunneling.
 pub struct DiagnosticsCoordinator
 {
     locator: ServerLocator,
@@ -83,12 +87,14 @@ pub struct DiagnosticsCoordinator
     tracer: Arc<dyn RouteTracer>,
     qos: Arc<dyn QosPolicyController>,
     dns_bench: Arc<dyn DispatchDnsBenchmarker>,
+    split_tunnel: Arc<dyn SplitTunnelController>,
     tracker: PingHistoryTracker,
     custom_target: Option<ProbeTarget>,
     trace_state: Arc<Mutex<TraceWorkerState>>,
     dns_state: Arc<Mutex<DnsWorkerState>>,
     qos_status: QosPolicyStatus,
     last_active_region: GenshinRegion,
+    last_candidate_game_ip: Option<IpAddr>,
     last_auto_traced_ip: Option<IpAddr>,
     edge_fallback: Option<FallbackProbe>,
     consecutive_direct_timeouts: usize,
@@ -102,6 +108,7 @@ impl DiagnosticsCoordinator
         tracer: Arc<dyn RouteTracer>,
         qos: Arc<dyn QosPolicyController>,
         dns_bench: Arc<dyn DispatchDnsBenchmarker>,
+        split_tunnel: Arc<dyn SplitTunnelController>,
     ) -> Self
     {
         let initial_qos = qos.inspect_status();
@@ -112,12 +119,14 @@ impl DiagnosticsCoordinator
             tracer,
             qos,
             dns_bench,
+            split_tunnel,
             tracker: PingHistoryTracker::new(),
             custom_target: None,
             trace_state: Arc::new(Mutex::new(TraceWorkerState::default())),
             dns_state: Arc::new(Mutex::new(DnsWorkerState::default())),
             qos_status: initial_qos,
             last_active_region: GenshinRegion::Unknown,
+            last_candidate_game_ip: None,
             last_auto_traced_ip: None,
             edge_fallback: None,
             consecutive_direct_timeouts: 0,
@@ -130,13 +139,85 @@ impl DiagnosticsCoordinator
         let tracer: Arc<dyn RouteTracer> = Arc::new(IcmpRouteTracer::new(Arc::clone(&prober)));
         let qos: Arc<dyn QosPolicyController> = Arc::new(WindowsQosManager::new());
         let dns_bench: Arc<dyn DispatchDnsBenchmarker> = Arc::new(UdpDnsBenchmarker::new());
+        let split_tunnel: Arc<dyn SplitTunnelController> =
+            Arc::new(WindowsSplitTunnelController::new());
         Self::new(
             ServerLocator::windows_default(),
             prober,
             tracer,
             qos,
             dns_bench,
+            split_tunnel,
         )
+    }
+
+    /// Starts the Wintun Layer-3 virtual adapter and injects a strict `/32` host split-tunnel route.
+    pub fn enable_split_tunnel(
+        &self,
+        explicit_ip: Option<IpAddr>,
+        mode: SplitTunnelMode,
+    ) -> Result<SplitTunnelStatus, EngineError>
+    {
+        let target = match mode
+        {
+            SplitTunnelMode::VerifyLoopback =>
+            {
+                explicit_ip.unwrap_or(IpAddr::V4(LOOPBACK_VERIFY_TARGET_IPV4))
+            }
+            SplitTunnelMode::CustomRoute => explicit_ip
+                .or(self.last_candidate_game_ip)
+                .ok_or_else(||
+                {
+                    EngineError::Platform(
+                        "Provide an explicit /32 target IP or launch Genshin Impact first"
+                            .to_string(),
+                    )
+                })?,
+        };
+        self.split_tunnel.start_tunnel(target, mode)
+    }
+
+    /// Tears down all `/32` split-tunnel routes and closes the Wintun session & adapter.
+    pub fn disable_split_tunnel(&self) -> Result<SplitTunnelStatus, EngineError>
+    {
+        self.split_tunnel.stop_tunnel()
+    }
+
+    /// Sends a live ICMP Echo probe against `198.18.0.254` to verify end-to-end Wintun ring-buffer routing.
+    pub fn verify_split_tunnel_loopback(&self) -> Result<String, String>
+    {
+        let snap = self.split_tunnel.status(self.last_candidate_game_ip);
+        if !snap.active
+        {
+            return Err("Start the Wintun Split-Tunnel Self-Test first".to_string());
+        }
+        if snap.mode != SplitTunnelMode::VerifyLoopback
+        {
+            return Err(
+                "Verify Loopback is only available in Self-Test Loopback (198.18.0.254/32) mode"
+                    .to_string(),
+            );
+        }
+        let target = IpAddr::V4(LOOPBACK_VERIFY_TARGET_IPV4);
+        let outcome = self.prober.probe(
+            target,
+            1000,
+            ProbeStrategy::Icmp
+            {
+                ttl: None,
+                tcp_fallback_port: None,
+            },
+        );
+        match outcome
+        {
+            ProbeOutcome::Reached { rtt_ms, .. } => Ok(format!(
+                "Verified! Windows routed {target}/32 into {} ring buffer and received ICMP reply in {rtt_ms:.1} ms.",
+                snap.adapter_name
+            )),
+            other => Err(format!(
+                "Probe to {target}/32 did not receive loopback reply ({other:?}). Ensure VerifyLoopback mode is active on {target}."
+            )),
+        }
     }
 
     /// Applies OS-layer Windows QoS / DSCP priority rules for Genshin Impact executables.
@@ -255,6 +336,10 @@ impl DiagnosticsCoordinator
             .as_ref()
             .map(|ep| ep.geo.region)
             .unwrap_or(GenshinRegion::Unknown);
+        self.last_candidate_game_ip = locator_snapshot
+            .active_game_server
+            .as_ref()
+            .and_then(|ep| ep.remote_addr.parse::<IpAddr>().ok());
         let primary_target = self.select_probe_target(&locator_snapshot);
         let probe_target = self.resolve_effective_target(primary_target.clone());
         self.tracker.sync_target(probe_target.clone());
@@ -310,6 +395,7 @@ impl DiagnosticsCoordinator
         let (traceroute, traceroute_running) =
             self.read_trace_for_target(primary_target.as_ref().or(probe_target.as_ref()));
         let (dns_benchmark, dns_benchmark_running) = self.read_dns_state();
+        let split_tunnel = self.split_tunnel.status(self.last_candidate_game_ip);
 
         DiagnosticsSnapshot
         {
@@ -320,6 +406,7 @@ impl DiagnosticsCoordinator
             qos: self.qos_status.clone(),
             dns_benchmark,
             dns_benchmark_running,
+            split_tunnel,
         }
     }
 
@@ -883,6 +970,75 @@ mod tests
         }
     }
 
+    #[derive(Default)]
+    struct MockSplitTunnel
+    {
+        state: Mutex<Option<(IpAddr, SplitTunnelMode)>>,
+    }
+
+    impl SplitTunnelController for MockSplitTunnel
+    {
+        fn status(&self, candidate_game_ip: Option<IpAddr>) -> SplitTunnelStatus
+        {
+            let active_cfg = *self.state.lock().unwrap();
+            SplitTunnelStatus
+            {
+                driver_available: true,
+                is_elevated: true,
+                active: active_cfg.is_some(),
+                mode: active_cfg
+                    .map(|(_, m)| m)
+                    .unwrap_or(SplitTunnelMode::VerifyLoopback),
+                adapter_name: "LeylineTun".to_string(),
+                tunnel_ip: active_cfg.map(|_| "10.66.66.2/24".to_string()),
+                mtu: 1340,
+                interface_metric: 5,
+                active_routes: active_cfg
+                    .map(|(ip, _)| vec![leyline_shared::ActiveSplitRoute
+                    {
+                        destination_ip: ip.to_string(),
+                        prefix_len: 32,
+                        interface_luid: 99,
+                        interface_index: 12,
+                        metric: 5,
+                    }])
+                    .unwrap_or_default(),
+                candidate_game_ip: candidate_game_ip.map(|ip| ip.to_string()),
+                egress_guard: leyline_shared::EgressGuardStatus
+                {
+                    physical_if_index: Some(4),
+                    physical_adapter_name: Some("Mock Wi-Fi".to_string()),
+                    clat_detected: false,
+                    unicast_if_bound: true,
+                    detail: "Mock IP_UNICAST_IF bound".to_string(),
+                },
+                packets_rx: if active_cfg.is_some() { 3 } else { 0 },
+                packets_tx: if active_cfg.is_some() { 3 } else { 0 },
+                bytes_rx: 0,
+                bytes_tx: 0,
+                detail: "Mock split-tunnel".to_string(),
+                updated_at_unix_ms: 1_700_000_000_000,
+            }
+        }
+
+        fn start_tunnel(
+            &self,
+            target_ip: IpAddr,
+            mode: SplitTunnelMode,
+        ) -> Result<SplitTunnelStatus, EngineError>
+        {
+            crate::route_manager::validate_split_route_target(target_ip)?;
+            *self.state.lock().unwrap() = Some((target_ip, mode));
+            Ok(self.status(None))
+        }
+
+        fn stop_tunnel(&self) -> Result<SplitTunnelStatus, EngineError>
+        {
+            *self.state.lock().unwrap() = None;
+            Ok(self.status(None))
+        }
+    }
+
     fn make_test_coord(
         locator: ServerLocator,
         prober: Arc<dyn LatencyProber>,
@@ -895,6 +1051,7 @@ mod tests
             tracer,
             Arc::new(MockQosController { elevated: true }),
             Arc::new(MockDnsBenchmarker),
+            Arc::new(MockSplitTunnel::default()),
         )
     }
 
@@ -1058,5 +1215,15 @@ mod tests
 
         let removed = coord.disable_qos().unwrap();
         assert!(!removed.enabled);
+
+        let st = coord
+            .enable_split_tunnel(None, SplitTunnelMode::VerifyLoopback)
+            .unwrap();
+        assert!(st.active);
+        assert_eq!(st.active_routes[0].destination_ip, "198.18.0.254");
+        assert!(coord.verify_split_tunnel_loopback().is_ok());
+
+        let stopped = coord.disable_split_tunnel().unwrap();
+        assert!(!stopped.active);
     }
 }

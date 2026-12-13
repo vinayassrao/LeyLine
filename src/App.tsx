@@ -8,8 +8,9 @@ import { HeaderBar } from "./components/HeaderBar";
 import { LatencyMetricsCard } from "./components/LatencyMetricsCard";
 import { ProcessStatusCard } from "./components/ProcessStatusCard";
 import { QosPriorityCard } from "./components/QosPriorityCard";
+import { SplitTunnelCard } from "./components/SplitTunnelCard";
 import { TracerouteCard } from "./components/TracerouteCard";
-import type { DiagnosticsSnapshot } from "./types/leyline";
+import type { DiagnosticsSnapshot, SplitTunnelMode } from "./types/leyline";
 
 export default function App()
 {
@@ -17,7 +18,9 @@ export default function App()
   const [error, setError] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
   const [qosBusy, setQosBusy] = useState(false);
+  const [tunnelBusy, setTunnelBusy] = useState(false);
   const [dnsFlushMsg, setDnsFlushMsg] = useState<string | null>(null);
+  const [tunnelLoopbackMsg, setTunnelLoopbackMsg] = useState<string | null>(null);
 
   const toErrorMessage = (err: unknown): string =>
     err instanceof Error ? err.message : String(err);
@@ -140,6 +143,57 @@ export default function App()
     }
   };
 
+  const handleStartSplitTunnel = async (
+    targetIp: string | null,
+    mode: SplitTunnelMode
+  ) =>
+  {
+    setTunnelBusy(true);
+    setTunnelLoopbackMsg(null);
+    try
+    {
+      await runSnapshotCommand("enable_split_tunnel", { targetIp, mode });
+    }
+    finally
+    {
+      setTunnelBusy(false);
+    }
+  };
+
+  const handleStopSplitTunnel = async () =>
+  {
+    setTunnelBusy(true);
+    setTunnelLoopbackMsg(null);
+    try
+    {
+      await runSnapshotCommand("disable_split_tunnel");
+    }
+    finally
+    {
+      setTunnelBusy(false);
+    }
+  };
+
+  const handleVerifyLoopback = async () =>
+  {
+    setTunnelBusy(true);
+    try
+    {
+      const msg = await invoke<string>("test_split_tunnel_loopback");
+      setTunnelLoopbackMsg(msg);
+      setError(null);
+      void refreshNow();
+    }
+    catch (err)
+    {
+      setError(toErrorMessage(err));
+    }
+    finally
+    {
+      setTunnelBusy(false);
+    }
+  };
+
   const handleMinimizeToTray = async () =>
   {
     try
@@ -181,6 +235,17 @@ export default function App()
         gameDetected={locator?.radar.detected ?? false}
         health={snapshot?.latency.health ?? "unknown"}
         healthReason={snapshot?.latency.healthReason}
+      />
+
+      <SplitTunnelCard
+        tunnel={snapshot?.splitTunnel ?? null}
+        busy={tunnelBusy}
+        loopbackMessage={tunnelLoopbackMsg}
+        onStartTunnel={(targetIp, mode) =>
+          void handleStartSplitTunnel(targetIp, mode)
+        }
+        onStopTunnel={() => void handleStopSplitTunnel()}
+        onVerifyLoopback={() => void handleVerifyLoopback()}
       />
 
       <LatencyMetricsCard
