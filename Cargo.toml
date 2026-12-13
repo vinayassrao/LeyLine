@@ -2,7 +2,9 @@
 resolver = "2"
 members = [
     "crates/leyline-shared",
+    "crates/leyline-protocol",
     "crates/leyline-engine",
+    "crates/leyline-relay",
     "src-tauri",
 ]
 

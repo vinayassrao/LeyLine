@@ -1,11 +1,13 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use leyline_engine::{
-    flush_windows_dns_cache, DiagnosticsCoordinator, DEFAULT_GAMING_DSCP,
+    flush_windows_dns_cache, DiagnosticsCoordinator, RelayConnectRequest, DEFAULT_GAMING_DSCP,
 };
-use leyline_shared::{DiagnosticsSnapshot, ServerHealthStatus, SplitTunnelMode};
+use leyline_shared::{
+    DiagnosticsSnapshot, ServerHealthStatus, SplitTunnelMode, StealthProfile,
+};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -45,6 +47,29 @@ fn parse_optional_ip(raw: Option<String>, ctx: &str) -> Result<Option<IpAddr>, S
             .map_err(|_| format!("Invalid IP address for {ctx}: {text}")),
         None => Ok(None),
     }
+}
+
+fn parse_optional_socket_addr(
+    raw: Option<String>,
+    default_port: u16,
+) -> Result<Option<SocketAddr>, String>
+{
+    let Some(text) = raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else
+    {
+        return Ok(None);
+    };
+
+    if let Ok(addr) = text.parse::<SocketAddr>()
+    {
+        return Ok(Some(addr));
+    }
+    if let Ok(ip) = text.parse::<IpAddr>()
+    {
+        return Ok(Some(SocketAddr::new(ip, default_port)));
+    }
+    Err(format!(
+        "Invalid relay endpoint '{text}' (expected IP:PORT such as 203.0.113.10:{default_port})"
+    ))
 }
 
 #[tauri::command]
@@ -184,6 +209,72 @@ fn test_split_tunnel_loopback(state: State<'_, AppState>) -> Result<String, Stri
 }
 
 #[tauri::command]
+fn connect_relay_tunnel(
+    state: State<'_, AppState>,
+    endpoint: Option<String>,
+    psk: Option<String>,
+    stealth_profile: Option<StealthProfile>,
+    use_local_test_relay: bool,
+    attach_wintun_route: Option<bool>,
+    route_target_ip: Option<String>,
+) -> Result<DiagnosticsSnapshot, String>
+{
+    let profile = stealth_profile.unwrap_or(StealthProfile::Standard);
+    let default_port = profile.default_port();
+    let parsed_endpoint = if use_local_test_relay
+    {
+        None
+    }
+    else
+    {
+        parse_optional_socket_addr(endpoint, default_port)?
+    };
+    let parsed_route_ip = parse_optional_ip(route_target_ip, "relay /32 route target")?;
+
+    let mut guard = state
+        .coordinator
+        .lock()
+        .map_err(|_| "Failed to acquire diagnostics coordinator lock".to_string())?;
+    guard
+        .connect_relay_tunnel(
+            RelayConnectRequest
+            {
+                endpoint: parsed_endpoint,
+                psk: psk.unwrap_or_default(),
+                stealth_profile: profile,
+                use_local_test_relay,
+            },
+            attach_wintun_route.unwrap_or(false),
+            parsed_route_ip,
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(guard.tick())
+}
+
+#[tauri::command]
+fn disconnect_relay_tunnel(state: State<'_, AppState>) -> Result<DiagnosticsSnapshot, String>
+{
+    let mut guard = state
+        .coordinator
+        .lock()
+        .map_err(|_| "Failed to acquire diagnostics coordinator lock".to_string())?;
+    guard
+        .disconnect_relay_tunnel()
+        .map_err(|e| e.to_string())?;
+    Ok(guard.tick())
+}
+
+#[tauri::command]
+fn ping_relay_tunnel(state: State<'_, AppState>) -> Result<String, String>
+{
+    let guard = state
+        .coordinator
+        .lock()
+        .map_err(|_| "Failed to acquire diagnostics coordinator lock".to_string())?;
+    guard.ping_relay_tunnel()
+}
+
+#[tauri::command]
 fn minimize_to_tray(app: AppHandle) -> Result<(), String>
 {
     if let Some(window) = app.get_webview_window("main")
@@ -222,7 +313,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()>
                 {
                     if let Ok(guard) = state.coordinator.lock()
                     {
-                        let _ = guard.disable_split_tunnel();
+                        guard.shutdown_all();
                     }
                 }
                 app.exit(0);
@@ -350,6 +441,9 @@ pub fn run()
             enable_split_tunnel,
             disable_split_tunnel,
             test_split_tunnel_loopback,
+            connect_relay_tunnel,
+            disconnect_relay_tunnel,
+            ping_relay_tunnel,
             minimize_to_tray
         ])
         .build(tauri::generate_context!())
@@ -362,7 +456,7 @@ pub fn run()
                 {
                     if let Ok(guard) = state.coordinator.lock()
                     {
-                        let _ = guard.disable_split_tunnel();
+                        guard.shutdown_all();
                     }
                 }
             }

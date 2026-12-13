@@ -647,9 +647,16 @@ pub fn flush_windows_dns_cache() -> Result<String, EngineError>
     if !output.status.success()
     {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let detail = if stderr.is_empty()
+        {
+            stdout
+        }
+        else
+        {
+            stderr
+        };
         return Err(EngineError::Platform(format!(
-            "ipconfig /flushdns failed: {}",
-            if stderr.is_empty() { stdout } else { stderr }
+            "ipconfig /flushdns failed: {detail}"
         )));
     }
     Ok(if stdout.is_empty()

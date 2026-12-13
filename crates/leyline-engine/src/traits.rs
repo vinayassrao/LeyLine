@@ -1,8 +1,11 @@
-use std::net::IpAddr;
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
 use leyline_shared::{
     DnsBenchmarkReport, EndpointRole, GeoMetadata, ProbeMethod, QosPolicyStatus, RadarSnapshot,
-    SplitTunnelMode, SplitTunnelStatus, TracerouteReport, TransportProtocol, UdpCaptureStatus,
+    RelayTunnelStatus, SplitTunnelMode, SplitTunnelStatus, StealthProfile, TracerouteReport,
+    TransportProtocol, UdpCaptureStatus,
 };
 
 use crate::error::EngineError;
@@ -150,4 +153,43 @@ pub trait SplitTunnelController: Send + Sync
         mode: SplitTunnelMode,
     ) -> Result<SplitTunnelStatus, EngineError>;
     fn stop_tunnel(&self) -> Result<SplitTunnelStatus, EngineError>;
+
+    /// Injects a decrypted inbound Layer-3 IPv4 packet from the relay into the active Wintun ring.
+    fn inject_inbound_ip_packet(&self, _packet: &[u8]) -> Result<bool, EngineError>
+    {
+        Ok(false)
+    }
+}
+
+/// Connection parameters for establishing a Day 6 ChaCha20-Poly1305 UDP relay session.
+#[derive(Clone)]
+pub struct RelayConnectRequest
+{
+    pub endpoint: Option<SocketAddr>,
+    pub psk: String,
+    pub stealth_profile: StealthProfile,
+    pub use_local_test_relay: bool,
+}
+
+impl fmt::Debug for RelayConnectRequest
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
+    {
+        f.debug_struct("RelayConnectRequest")
+            .field("endpoint", &self.endpoint)
+            .field("psk", &"<redacted>")
+            .field("stealth_profile", &self.stealth_profile)
+            .field("use_local_test_relay", &self.use_local_test_relay)
+            .finish()
+    }
+}
+
+/// Abstraction for managing the encrypted ChaCha20-Poly1305 UDP relay client (DIP/ISP).
+pub trait RelayTunnelController: Send + Sync
+{
+    fn status(&self) -> RelayTunnelStatus;
+    fn connect(&self, request: RelayConnectRequest) -> Result<RelayTunnelStatus, EngineError>;
+    fn disconnect(&self) -> Result<RelayTunnelStatus, EngineError>;
+    fn probe_rtt(&self) -> Result<f64, EngineError>;
+    fn forwarder(&self) -> Arc<dyn TunnelPacketForwarder>;
 }

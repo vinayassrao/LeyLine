@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use leyline_shared::{
     DiagnosticsSnapshot, DiscoveredEndpoint, DnsBenchmarkReport, GenshinRegion, ProbeMethod,
-    QosPolicyStatus, ServerLocatorSnapshot, SplitTunnelMode, SplitTunnelStatus, TracerouteReport,
-    TransportProtocol,
+    QosPolicyStatus, RelayConnectionState, RelayTunnelStatus, ServerLocatorSnapshot,
+    SplitTunnelMode, SplitTunnelStatus, TracerouteReport, TransportProtocol,
 };
 
 use crate::current_unix_ms;
@@ -15,13 +15,14 @@ use crate::dns_bench::{
 };
 use crate::error::EngineError;
 use crate::icmp_prober::WindowsIcmpProber;
+use crate::relay_client::EncryptedRelayClient;
 use crate::route_manager::LOOPBACK_VERIFY_TARGET_IPV4;
 use crate::server_locator::ServerLocator;
 use crate::split_tunnel::WindowsSplitTunnelController;
 use crate::traceroute::IcmpRouteTracer;
 use crate::traits::{
     DispatchDnsBenchmarker, LatencyProber, ProbeOutcome, ProbeStrategy, QosPolicyController,
-    RouteTracer, SplitTunnelController,
+    RelayConnectRequest, RelayTunnelController, RouteTracer, SplitTunnelController,
 };
 use crate::windows_qos::WindowsQosManager;
 
@@ -77,9 +78,9 @@ impl FallbackProbe
     }
 }
 
-/// Dependency-inverted Day 5 coordinator combining server discovery, 1Hz latency probing,
+/// Dependency-inverted Day 6 coordinator combining server discovery, 1Hz latency probing,
 /// Green/Yellow/Red health evaluation, traceroutes, Windows QoS/DSCP, dispatch DNS benchmarks,
-/// and Wintun Layer-3 `/32` split-tunneling.
+/// Wintun Layer-3 `/32` split-tunneling, and ChaCha20-Poly1305 encrypted UDP relay transport.
 pub struct DiagnosticsCoordinator
 {
     locator: ServerLocator,
@@ -88,6 +89,7 @@ pub struct DiagnosticsCoordinator
     qos: Arc<dyn QosPolicyController>,
     dns_bench: Arc<dyn DispatchDnsBenchmarker>,
     split_tunnel: Arc<dyn SplitTunnelController>,
+    relay: Arc<dyn RelayTunnelController>,
     tracker: PingHistoryTracker,
     custom_target: Option<ProbeTarget>,
     trace_state: Arc<Mutex<TraceWorkerState>>,
@@ -109,6 +111,7 @@ impl DiagnosticsCoordinator
         qos: Arc<dyn QosPolicyController>,
         dns_bench: Arc<dyn DispatchDnsBenchmarker>,
         split_tunnel: Arc<dyn SplitTunnelController>,
+        relay: Arc<dyn RelayTunnelController>,
     ) -> Self
     {
         let initial_qos = qos.inspect_status();
@@ -120,6 +123,7 @@ impl DiagnosticsCoordinator
             qos,
             dns_bench,
             split_tunnel,
+            relay,
             tracker: PingHistoryTracker::new(),
             custom_target: None,
             trace_state: Arc::new(Mutex::new(TraceWorkerState::default())),
@@ -139,8 +143,13 @@ impl DiagnosticsCoordinator
         let tracer: Arc<dyn RouteTracer> = Arc::new(IcmpRouteTracer::new(Arc::clone(&prober)));
         let qos: Arc<dyn QosPolicyController> = Arc::new(WindowsQosManager::new());
         let dns_bench: Arc<dyn DispatchDnsBenchmarker> = Arc::new(UdpDnsBenchmarker::new());
+        let split_tunnel_concrete = Arc::new(WindowsSplitTunnelController::new());
         let split_tunnel: Arc<dyn SplitTunnelController> =
-            Arc::new(WindowsSplitTunnelController::new());
+            Arc::clone(&split_tunnel_concrete) as Arc<dyn SplitTunnelController>;
+        let relay_concrete = Arc::new(EncryptedRelayClient::new(Arc::clone(&split_tunnel)));
+        split_tunnel_concrete.set_relay_forwarder(relay_concrete.forwarder());
+        let relay: Arc<dyn RelayTunnelController> = relay_concrete;
+
         Self::new(
             ServerLocator::windows_default(),
             prober,
@@ -148,6 +157,7 @@ impl DiagnosticsCoordinator
             qos,
             dns_bench,
             split_tunnel,
+            relay,
         )
     }
 
@@ -163,6 +173,43 @@ impl DiagnosticsCoordinator
             SplitTunnelMode::VerifyLoopback =>
             {
                 explicit_ip.unwrap_or(IpAddr::V4(LOOPBACK_VERIFY_TARGET_IPV4))
+            }
+            SplitTunnelMode::EncryptedRelay =>
+            {
+                let relay_snap = self.relay.status();
+                if relay_snap.state != RelayConnectionState::Connected
+                {
+                    return Err(EngineError::Platform(
+                        "Connect the Encrypted UDP Relay first before attaching a Wintun /32 route in EncryptedRelay mode"
+                            .to_string(),
+                    ));
+                }
+                let chosen = if let Some(ip) = explicit_ip
+                {
+                    ip
+                }
+                else if relay_snap.using_local_test_relay
+                {
+                    IpAddr::V4(LOOPBACK_VERIFY_TARGET_IPV4)
+                }
+                else
+                {
+                    self.last_candidate_game_ip.ok_or_else(||
+                    {
+                        EngineError::Platform(
+                            "Provide an explicit /32 IPv4 target or launch Genshin Impact first"
+                                .to_string(),
+                        )
+                    })?
+                };
+                if !chosen.is_ipv4()
+                {
+                    return Err(EngineError::Platform(
+                        "EncryptedRelay split-tunneling requires an IPv4 /32 target address"
+                            .to_string(),
+                    ));
+                }
+                chosen
             }
             SplitTunnelMode::CustomRoute => explicit_ip
                 .or(self.last_candidate_game_ip)
@@ -183,7 +230,8 @@ impl DiagnosticsCoordinator
         self.split_tunnel.stop_tunnel()
     }
 
-    /// Sends a live ICMP Echo probe against `198.18.0.254` to verify end-to-end Wintun ring-buffer routing.
+    /// Sends a live ICMP Echo probe against `198.18.0.254` to verify end-to-end Wintun ring-buffer
+    /// (and, when in `EncryptedRelay` mode, ChaCha20-Poly1305 UDP relay) routing.
     pub fn verify_split_tunnel_loopback(&self) -> Result<String, String>
     {
         let snap = self.split_tunnel.status(self.last_candidate_game_ip);
@@ -191,17 +239,25 @@ impl DiagnosticsCoordinator
         {
             return Err("Start the Wintun Split-Tunnel Self-Test first".to_string());
         }
+        let target = IpAddr::V4(LOOPBACK_VERIFY_TARGET_IPV4);
+        let target_str = target.to_string();
+        let routes_self_test = snap
+            .active_routes
+            .iter()
+            .any(|r| r.destination_ip == target_str);
+
         if snap.mode != SplitTunnelMode::VerifyLoopback
+            && !(snap.mode == SplitTunnelMode::EncryptedRelay && routes_self_test)
         {
             return Err(
-                "Verify Loopback is only available in Self-Test Loopback (198.18.0.254/32) mode"
+                "Loopback ping verification requires 198.18.0.254/32 routed in Self-Test Loopback or EncryptedRelay mode"
                     .to_string(),
             );
         }
-        let target = IpAddr::V4(LOOPBACK_VERIFY_TARGET_IPV4);
+
         let outcome = self.prober.probe(
             target,
-            1000,
+            1200,
             ProbeStrategy::Icmp
             {
                 ttl: None,
@@ -210,14 +266,95 @@ impl DiagnosticsCoordinator
         );
         match outcome
         {
-            ProbeOutcome::Reached { rtt_ms, .. } => Ok(format!(
-                "Verified! Windows routed {target}/32 into {} ring buffer and received ICMP reply in {rtt_ms:.1} ms.",
-                snap.adapter_name
-            )),
+            ProbeOutcome::Reached { rtt_ms, .. } =>
+            {
+                if snap.mode == SplitTunnelMode::EncryptedRelay
+                {
+                    Ok(format!(
+                        "Verified Encrypted E2E ({rtt_ms:.1} ms): Windows routed {target}/32 -> {} -> ChaCha20-Poly1305 UDP Relay -> {} -> Windows.",
+                        snap.adapter_name, snap.adapter_name
+                    ))
+                }
+                else
+                {
+                    Ok(format!(
+                        "Verified ({rtt_ms:.1} ms): Windows routed {target}/32 into {} ring buffer and received ICMP reply.",
+                        snap.adapter_name
+                    ))
+                }
+            }
             other => Err(format!(
-                "Probe to {target}/32 did not receive loopback reply ({other:?}). Ensure VerifyLoopback mode is active on {target}."
+                "Probe to {target}/32 did not receive reply ({other:?}). Ensure {target}/32 route is active."
             )),
         }
+    }
+
+    /// Establishes an encrypted ChaCha20-Poly1305 UDP relay session and optionally attaches Wintun `/32` routing.
+    pub fn connect_relay_tunnel(
+        &self,
+        request: RelayConnectRequest,
+        attach_wintun_route: bool,
+        explicit_route_ip: Option<IpAddr>,
+    ) -> Result<RelayTunnelStatus, EngineError>
+    {
+        let status = match self.relay.connect(request)
+        {
+            Ok(s) => s,
+            Err(err) =>
+            {
+                // Fail-safe fallback: if a previous EncryptedRelay /32 route was active, tear it down
+                // so traffic returns directly to the ISP instead of entering an unattached tunnel.
+                let tun_snap = self.split_tunnel.status(self.last_candidate_game_ip);
+                if tun_snap.active && tun_snap.mode == SplitTunnelMode::EncryptedRelay
+                {
+                    let _ = self.split_tunnel.stop_tunnel();
+                }
+                return Err(err);
+            }
+        };
+        if attach_wintun_route
+        {
+            if let Err(err) = self.enable_split_tunnel(explicit_route_ip, SplitTunnelMode::EncryptedRelay)
+            {
+                let _ = self.relay.disconnect();
+                return Err(err);
+            }
+        }
+        Ok(status)
+    }
+
+    /// Disconnects the encrypted UDP relay session and tears down any dependent `EncryptedRelay` `/32` route.
+    pub fn disconnect_relay_tunnel(&self) -> Result<RelayTunnelStatus, EngineError>
+    {
+        let tun_snap = self.split_tunnel.status(self.last_candidate_game_ip);
+        if tun_snap.active && tun_snap.mode == SplitTunnelMode::EncryptedRelay
+        {
+            let _ = self.split_tunnel.stop_tunnel();
+        }
+        self.relay.disconnect()
+    }
+
+    /// Sends an authenticated in-band `ProbePing` frame over the ChaCha20-Poly1305 UDP tunnel and returns RTT.
+    pub fn ping_relay_tunnel(&self) -> Result<String, String>
+    {
+        let snap = self.relay.status();
+        if snap.state != RelayConnectionState::Connected
+        {
+            return Err("Connect the Encrypted UDP Relay first".to_string());
+        }
+        let rtt_ms = self.relay.probe_rtt().map_err(|e| e.to_string())?;
+        let profile_text = snap.stealth_profile.label();
+        let ep = snap.endpoint.unwrap_or_else(|| "relay".to_string());
+        Ok(format!(
+            "Encrypted ProbePing -> ProbePong roundtrip to {ep} ({profile_text}): {rtt_ms:.1} ms"
+        ))
+    }
+
+    /// Cleanly tears down all `/32` split-tunnel routes and active relay sessions before application exit.
+    pub fn shutdown_all(&self)
+    {
+        let _ = self.split_tunnel.stop_tunnel();
+        let _ = self.relay.disconnect();
     }
 
     /// Applies OS-layer Windows QoS / DSCP priority rules for Genshin Impact executables.
@@ -396,6 +533,7 @@ impl DiagnosticsCoordinator
             self.read_trace_for_target(primary_target.as_ref().or(probe_target.as_ref()));
         let (dns_benchmark, dns_benchmark_running) = self.read_dns_state();
         let split_tunnel = self.split_tunnel.status(self.last_candidate_game_ip);
+        let relay = self.relay.status();
 
         DiagnosticsSnapshot
         {
@@ -407,6 +545,7 @@ impl DiagnosticsCoordinator
             dns_benchmark,
             dns_benchmark_running,
             split_tunnel,
+            relay,
         }
     }
 
@@ -674,7 +813,7 @@ mod tests
 
     use leyline_shared::{
         CaptureModeStatus, GameEdition, GameProcessInfo, RadarSnapshot, ServerHealthStatus,
-        UdpCaptureStatus,
+        StealthProfile, UdpCaptureStatus,
     };
 
     use super::*;
@@ -907,7 +1046,14 @@ mod tests
                 supported: true,
                 is_elevated: self.elevated,
                 enabled,
-                dscp_value: if enabled { dscp } else { 0 },
+                dscp_value: if enabled
+                {
+                    dscp
+                }
+                else
+                {
+                    0
+                },
                 active_policies: if enabled
                 {
                     vec!["Leyline-GenshinImpact".to_string()]
@@ -1012,8 +1158,22 @@ mod tests
                     unicast_if_bound: true,
                     detail: "Mock IP_UNICAST_IF bound".to_string(),
                 },
-                packets_rx: if active_cfg.is_some() { 3 } else { 0 },
-                packets_tx: if active_cfg.is_some() { 3 } else { 0 },
+                packets_rx: if active_cfg.is_some()
+                {
+                    3
+                }
+                else
+                {
+                    0
+                },
+                packets_tx: if active_cfg.is_some()
+                {
+                    3
+                }
+                else
+                {
+                    0
+                },
                 bytes_rx: 0,
                 bytes_tx: 0,
                 detail: "Mock split-tunnel".to_string(),
@@ -1039,6 +1199,85 @@ mod tests
         }
     }
 
+    #[derive(Default)]
+    struct MockRelayController
+    {
+        connected: Mutex<Option<RelayConnectRequest>>,
+    }
+
+    impl RelayTunnelController for MockRelayController
+    {
+        fn status(&self) -> RelayTunnelStatus
+        {
+            let guard = self.connected.lock().unwrap();
+            match *guard
+            {
+                Some(ref req) => RelayTunnelStatus
+                {
+                    state: RelayConnectionState::Connected,
+                    endpoint: Some(
+                        req.endpoint
+                            .map(|a| a.to_string())
+                            .unwrap_or_else(|| "127.0.0.1:51820".to_string()),
+                    ),
+                    using_local_test_relay: req.use_local_test_relay,
+                    stealth_profile: req.stealth_profile,
+                    session_id: Some(0x1234_5678),
+                    relay_rtt_ms: Some(1.2),
+                    frames_tx: 4,
+                    frames_rx: 4,
+                    bytes_tx: 256,
+                    bytes_rx: 256,
+                    replay_drops: 0,
+                    detail: "Mock relay connected".to_string(),
+                    updated_at_unix_ms: 1_700_000_000_000,
+                },
+                None => RelayTunnelStatus
+                {
+                    state: RelayConnectionState::Disconnected,
+                    endpoint: None,
+                    using_local_test_relay: true,
+                    stealth_profile: StealthProfile::Standard,
+                    session_id: None,
+                    relay_rtt_ms: None,
+                    frames_tx: 0,
+                    frames_rx: 0,
+                    bytes_tx: 0,
+                    bytes_rx: 0,
+                    replay_drops: 0,
+                    detail: "Mock relay standby".to_string(),
+                    updated_at_unix_ms: 1_700_000_000_000,
+                },
+            }
+        }
+
+        fn connect(&self, request: RelayConnectRequest) -> Result<RelayTunnelStatus, EngineError>
+        {
+            *self.connected.lock().unwrap() = Some(request);
+            Ok(self.status())
+        }
+
+        fn disconnect(&self) -> Result<RelayTunnelStatus, EngineError>
+        {
+            *self.connected.lock().unwrap() = None;
+            Ok(self.status())
+        }
+
+        fn probe_rtt(&self) -> Result<f64, EngineError>
+        {
+            if self.connected.lock().unwrap().is_none()
+            {
+                return Err(EngineError::Platform("Disconnected".to_string()));
+            }
+            Ok(1.2)
+        }
+
+        fn forwarder(&self) -> Arc<dyn crate::traits::TunnelPacketForwarder>
+        {
+            Arc::new(crate::ip_packet::NullInspectForwarder)
+        }
+    }
+
     fn make_test_coord(
         locator: ServerLocator,
         prober: Arc<dyn LatencyProber>,
@@ -1052,6 +1291,7 @@ mod tests
             Arc::new(MockQosController { elevated: true }),
             Arc::new(MockDnsBenchmarker),
             Arc::new(MockSplitTunnel::default()),
+            Arc::new(MockRelayController::default()),
         )
     }
 
@@ -1225,5 +1465,30 @@ mod tests
 
         let stopped = coord.disable_split_tunnel().unwrap();
         assert!(!stopped.active);
+
+        // Day 6 relay + dependent EncryptedRelay split-tunnel lifecycle verification
+        assert!(coord
+            .enable_split_tunnel(None, SplitTunnelMode::EncryptedRelay)
+            .is_err());
+        let rel = coord
+            .connect_relay_tunnel(
+                RelayConnectRequest
+                {
+                    endpoint: None,
+                    psk: "test-psk".to_string(),
+                    stealth_profile: StealthProfile::QuicMasque443,
+                    use_local_test_relay: true,
+                },
+                true,
+                None,
+            )
+            .unwrap();
+        assert_eq!(rel.state, RelayConnectionState::Connected);
+        assert!(coord.ping_relay_tunnel().is_ok());
+        assert!(coord.verify_split_tunnel_loopback().is_ok());
+
+        let rel_disc = coord.disconnect_relay_tunnel().unwrap();
+        assert_eq!(rel_disc.state, RelayConnectionState::Disconnected);
+        assert!(!coord.tick().split_tunnel.active);
     }
 }

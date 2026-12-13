@@ -10,8 +10,7 @@ pub const DEFAULT_TUNNEL_MTU: u32 = 1340;
 pub const DEFAULT_TUNNEL_METRIC: u32 = 5;
 pub const DEFAULT_TUNNEL_IPV4: Ipv4Addr = Ipv4Addr::new(10, 66, 66, 2);
 pub const DEFAULT_TUNNEL_PREFIX_LEN: u8 = 24;
-/// RFC 2544 isolated benchmark IPv4 address used for safe live Wintun `/32` self-tests.
-pub const LOOPBACK_VERIFY_TARGET_IPV4: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 254);
+pub use leyline_protocol::SELF_TEST_VERIFY_IPV4 as LOOPBACK_VERIFY_TARGET_IPV4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhysicalEgressInspection

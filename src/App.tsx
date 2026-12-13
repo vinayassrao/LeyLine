@@ -8,6 +8,10 @@ import { HeaderBar } from "./components/HeaderBar";
 import { LatencyMetricsCard } from "./components/LatencyMetricsCard";
 import { ProcessStatusCard } from "./components/ProcessStatusCard";
 import { QosPriorityCard } from "./components/QosPriorityCard";
+import {
+  RelayTunnelCard,
+  type RelayConnectOptions,
+} from "./components/RelayTunnelCard";
 import { SplitTunnelCard } from "./components/SplitTunnelCard";
 import { TracerouteCard } from "./components/TracerouteCard";
 import type { DiagnosticsSnapshot, SplitTunnelMode } from "./types/leyline";
@@ -19,8 +23,10 @@ export default function App()
   const [scanning, setScanning] = useState(false);
   const [qosBusy, setQosBusy] = useState(false);
   const [tunnelBusy, setTunnelBusy] = useState(false);
+  const [relayBusy, setRelayBusy] = useState(false);
   const [dnsFlushMsg, setDnsFlushMsg] = useState<string | null>(null);
   const [tunnelLoopbackMsg, setTunnelLoopbackMsg] = useState<string | null>(null);
+  const [relayPingMsg, setRelayPingMsg] = useState<string | null>(null);
 
   const toErrorMessage = (err: unknown): string =>
     err instanceof Error ? err.message : String(err);
@@ -194,6 +200,61 @@ export default function App()
     }
   };
 
+  const handleConnectRelay = async (opts: RelayConnectOptions) =>
+  {
+    setRelayBusy(true);
+    setRelayPingMsg(null);
+    try
+    {
+      await runSnapshotCommand("connect_relay_tunnel", {
+        endpoint: opts.endpoint,
+        psk: opts.psk,
+        stealthProfile: opts.stealthProfile,
+        useLocalTestRelay: opts.useLocalTestRelay,
+        attachWintunRoute: opts.attachWintunRoute,
+        routeTargetIp: opts.routeTargetIp,
+      });
+    }
+    finally
+    {
+      setRelayBusy(false);
+    }
+  };
+
+  const handleDisconnectRelay = async () =>
+  {
+    setRelayBusy(true);
+    setRelayPingMsg(null);
+    try
+    {
+      await runSnapshotCommand("disconnect_relay_tunnel");
+    }
+    finally
+    {
+      setRelayBusy(false);
+    }
+  };
+
+  const handlePingRelay = async () =>
+  {
+    setRelayBusy(true);
+    try
+    {
+      const msg = await invoke<string>("ping_relay_tunnel");
+      setRelayPingMsg(msg);
+      setError(null);
+      void refreshNow();
+    }
+    catch (err)
+    {
+      setError(toErrorMessage(err));
+    }
+    finally
+    {
+      setRelayBusy(false);
+    }
+  };
+
   const handleMinimizeToTray = async () =>
   {
     try
@@ -235,6 +296,16 @@ export default function App()
         gameDetected={locator?.radar.detected ?? false}
         health={snapshot?.latency.health ?? "unknown"}
         healthReason={snapshot?.latency.healthReason}
+      />
+
+      <RelayTunnelCard
+        relay={snapshot?.relay ?? null}
+        splitTunnel={snapshot?.splitTunnel ?? null}
+        busy={relayBusy}
+        pingMessage={relayPingMsg}
+        onConnectRelay={(opts) => void handleConnectRelay(opts)}
+        onDisconnectRelay={() => void handleDisconnectRelay()}
+        onPingRelay={() => void handlePingRelay()}
       />
 
       <SplitTunnelCard

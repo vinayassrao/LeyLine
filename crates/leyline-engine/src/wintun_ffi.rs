@@ -337,6 +337,7 @@ pub struct WintunSession
     adapter: Arc<WintunAdapter>,
     session: WintunSessionHandle,
     read_event: HANDLE,
+    send_lock: std::sync::Mutex<()>,
 }
 
 #[cfg(windows)]
@@ -373,6 +374,7 @@ impl WintunSession
             adapter,
             session,
             read_event,
+            send_lock: std::sync::Mutex::new(()),
         }))
     }
 
@@ -417,6 +419,11 @@ impl WintunSession
                 payload.len()
             )));
         }
+
+        let _guard = self
+            .send_lock
+            .lock()
+            .map_err(|_| EngineError::LockPoisoned("WintunSession::send_lock"))?;
 
         let buf =
             unsafe { (self.adapter.lib.allocate_send_packet)(self.session, payload.len() as u32) };

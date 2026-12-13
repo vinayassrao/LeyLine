@@ -1,0 +1,11 @@
+[package]
+name = "leyline-relay"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+leyline-protocol = { path = "../leyline-protocol" }
+leyline-shared = { path = "../leyline-shared" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

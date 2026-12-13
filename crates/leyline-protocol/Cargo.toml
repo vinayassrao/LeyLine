@@ -1,0 +1,11 @@
+[package]
+name = "leyline-protocol"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chacha20poly1305 = "0.10"
+getrandom = "0.2"
+leyline-shared = { path = "../leyline-shared" }
+sha2 = "0.10"
+zeroize = { version = "1.9", default-features = false }

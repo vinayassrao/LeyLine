@@ -165,6 +165,7 @@ pub struct WindowsSplitTunnelController
 {
     active: Mutex<Option<ActiveTunnelInstance>>,
     idle_guard_cache: Mutex<EgressGuardStatus>,
+    relay_forwarder: Mutex<Option<Arc<dyn TunnelPacketForwarder>>>,
 }
 
 impl Default for WindowsSplitTunnelController
@@ -192,6 +193,15 @@ impl WindowsSplitTunnelController
         {
             active: Mutex::new(None),
             idle_guard_cache: Mutex::new(build_idle_egress_guard()),
+            relay_forwarder: Mutex::new(None),
+        }
+    }
+
+    pub fn set_relay_forwarder(&self, forwarder: Arc<dyn TunnelPacketForwarder>)
+    {
+        if let Ok(mut guard) = self.relay_forwarder.lock()
+        {
+            *guard = Some(forwarder);
         }
     }
 
@@ -332,6 +342,24 @@ impl SplitTunnelController for WindowsSplitTunnelController
                 prev.shutdown();
             }
 
+            let forwarder: Arc<dyn TunnelPacketForwarder> = match mode
+            {
+                SplitTunnelMode::VerifyLoopback => Arc::new(IcmpEchoLoopbackForwarder),
+                SplitTunnelMode::EncryptedRelay => self
+                    .relay_forwarder
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .ok_or_else(||
+                    {
+                        EngineError::Platform(
+                            "Encrypted relay forwarder is not attached to split-tunnel controller"
+                                .to_string(),
+                        )
+                    })?,
+                SplitTunnelMode::CustomRoute => Arc::new(NullInspectForwarder),
+            };
+
             // Pin the outer UDP socket to the physical NIC before bringing up Wintun routes.
             let phys = inspect_physical_egress(LEYLINE_ADAPTER_NAME);
             let phys_idx = phys.interface_index.ok_or_else(||
@@ -372,12 +400,6 @@ impl SplitTunnelController for WindowsSplitTunnelController
                     drop(adapter);
                     return Err(err);
                 }
-            };
-
-            let forwarder: Arc<dyn TunnelPacketForwarder> = match mode
-            {
-                SplitTunnelMode::VerifyLoopback => Arc::new(IcmpEchoLoopbackForwarder),
-                SplitTunnelMode::CustomRoute => Arc::new(NullInspectForwarder),
             };
 
             let counters = Arc::new(TunnelPacketCounters::default());
@@ -451,5 +473,40 @@ impl SplitTunnelController for WindowsSplitTunnelController
 
         self.refresh_idle_egress_guard();
         Ok(self.status(None))
+    }
+
+    fn inject_inbound_ip_packet(&self, packet: &[u8]) -> Result<bool, EngineError>
+    {
+        #[cfg(not(windows))]
+        {
+            let _ = packet;
+            Ok(false)
+        }
+
+        #[cfg(windows)]
+        {
+            let targets =
+            {
+                let guard = self.active.lock().map_err(|_|
+                {
+                    EngineError::LockPoisoned("WindowsSplitTunnelController::active")
+                })?;
+                guard
+                    .as_ref()
+                    .and_then(|inst| inst.session.as_ref().map(|s| (Arc::clone(s), Arc::clone(&inst.counters))))
+            };
+
+            let Some((session, counters)) = targets else
+            {
+                return Ok(false);
+            };
+
+            session.send_packet(packet)?;
+            counters.packets_tx.fetch_add(1, Ordering::Relaxed);
+            counters
+                .bytes_tx
+                .fetch_add(packet.len() as u64, Ordering::Relaxed);
+            Ok(true)
+        }
     }
 }

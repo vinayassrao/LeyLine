@@ -6,6 +6,8 @@
 
 ## Tech Stack
 - **Core Engine (`crates/leyline-engine`):** Rust (`sysinfo`, `windows-sys`, `serde`, `serde_json`)
+- **Wire Protocol (`crates/leyline-protocol`):** Rust (`chacha20poly1305`, `sha2`, `getrandom`, RFC 6479 replay window, QUIC/MASQUE stealth header masking)
+- **Linux VPS Relay (`crates/leyline-relay`):** Rust (`recvmmsg`/`sendmmsg`, `UDP_SEGMENT` GSO, `tc cake diffserv4`, userspace L3↔L4 UDP NAT)
 - **Shared IPC Schema (`crates/leyline-shared`):** Rust (`serde`)
 - **Desktop App (`src-tauri` + `src/`):** Tauri v2 + React + TypeScript + Tailwind CSS
 
@@ -27,6 +29,6 @@ pnpm tauri dev
 - **Day 3 (Done):** Real-time RTT, jitter, packet loss, hop-by-hop traceroute diagnostics, Companion TCP/TTL fallback & **Server Health Status** indicator (Green / Yellow / Red)
 - **Day 4 (Done):** Local Windows QoS / DSCP priority (`NetQosPolicy`) & uncached RFC 1035 HoYoverse dispatch DNS benchmarking
 - **Day 5 (Done):** Anti-cheat-safe `Wintun` Layer-3 virtual adapter, `/32` split-tunneling (`CreateIpForwardEntry2`), `464XLAT` metric precedence & `IP_UNICAST_IF` loop guard
-- **Day 6:** Rust Linux VPS relay server (`ChaCha20-Poly1305` UDP + `recvmmsg`/GSO + `tc cake`) & optional stealth profile (`MASQUE` / `AmneziaWG`-style)
+- **Day 6 (Done):** Rust Linux VPS relay server (`ChaCha20-Poly1305` UDP + `recvmmsg`/GSO + `tc cake`) & optional stealth profile (`MASQUE` / `AmneziaWG`-style)
 - **Day 7:** Multi-node route optimizer, Paris-flow relay probing, causal sliding-window FEC (`Tetrys`) & conditional dual-path packet duplication
 - **Day 8:** Auto-boost tray mode, fail-safe route cleanup, full UI overhaul, licensing & third-party compliance (`LICENSE` / EULA + `NOTICE`), and Windows installer

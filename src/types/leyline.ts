@@ -171,7 +171,35 @@ export interface DnsBenchmarkReport
   results: DnsResolverResult[];
 }
 
-export type SplitTunnelMode = "verify_loopback" | "custom_route";
+export type SplitTunnelMode =
+  | "verify_loopback"
+  | "encrypted_relay"
+  | "custom_route";
+
+export type StealthProfile = "standard" | "quic_masque_443";
+
+export type RelayConnectionState =
+  | "disconnected"
+  | "handshaking"
+  | "connected"
+  | "error";
+
+export interface RelayTunnelStatus
+{
+  state: RelayConnectionState;
+  endpoint: string | null;
+  usingLocalTestRelay: boolean;
+  stealthProfile: StealthProfile;
+  sessionId: number | null;
+  relayRttMs: number | null;
+  framesTx: number;
+  framesRx: number;
+  bytesTx: number;
+  bytesRx: number;
+  replayDrops: number;
+  detail: string;
+  updatedAtUnixMs: number;
+}
 
 export interface ActiveSplitRoute
 {
@@ -222,4 +250,5 @@ export interface DiagnosticsSnapshot
   dnsBenchmark: DnsBenchmarkReport | null;
   dnsBenchmarkRunning: boolean;
   splitTunnel: SplitTunnelStatus;
+  relay: RelayTunnelStatus;
 }

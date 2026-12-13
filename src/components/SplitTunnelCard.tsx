@@ -51,9 +51,18 @@ export function SplitTunnelCard({
         ? null
         : trimmed.length > 0
         ? trimmed
+        : mode === "encrypted_relay"
+        ? null
         : tunnel?.candidateGameIp ?? null;
     onStartTunnel(target, mode);
   };
+
+  const canVerifySelfTest =
+    isActive &&
+    (tunnel?.mode === "verify_loopback" ||
+      (tunnel?.mode === "encrypted_relay" &&
+        (tunnel?.activeRoutes.some((r) => r.destinationIp === "198.18.0.254") ??
+          false)));
 
   return (
     <section className="rounded-2xl bg-slate-900/70 border border-slate-800/90 p-5 shadow-xl">
@@ -106,19 +115,25 @@ export function SplitTunnelCard({
             <option value="verify_loopback">
               Self-Test Loopback (198.18.0.254/32)
             </option>
+            <option value="encrypted_relay">
+              Encrypted VPS Relay (/32 -&gt; ChaCha20-Poly1305)
+            </option>
             <option value="custom_route">
-              Custom /32 Host Intercept (Day 6 Relay Seam)
+              Custom /32 Host Intercept (Capture Only)
             </option>
           </select>
 
-          {displayedMode === "custom_route" && (
+          {(displayedMode === "custom_route" ||
+            displayedMode === "encrypted_relay") && (
             <input
               type="text"
               value={customIp}
               onChange={(e) => setCustomIp(e.target.value)}
               disabled={busy || isActive}
-              placeholder={tunnel?.candidateGameIp ?? "Target /32 IP"}
-              className="w-40 text-xs px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+              placeholder={
+                tunnel?.candidateGameIp ?? "Target /32 IP (or 198.18.0.254)"
+              }
+              className="w-48 text-xs px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
             />
           )}
 
@@ -138,14 +153,16 @@ export function SplitTunnelCard({
             </button>
           ) : (
             <>
-              {tunnel?.mode === "verify_loopback" && (
+              {canVerifySelfTest && (
                 <button
                   onClick={onVerifyLoopback}
                   disabled={busy}
                   className="flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-200 transition disabled:opacity-45 cursor-pointer"
                 >
                   <CheckCircle2 className="h-3.5 w-3.5" />
-                  Verify Loopback
+                  {tunnel?.mode === "encrypted_relay"
+                    ? "Verify Encrypted E2E"
+                    : "Verify Loopback"}
                 </button>
               )}
               <button
@@ -163,7 +180,7 @@ export function SplitTunnelCard({
 
       {mode === "custom_route" && !isActive && (
         <div className="mb-3 rounded-lg bg-amber-500/10 border border-amber-500/25 px-3 py-2 text-[11px] text-amber-200">
-          Note: Until Day 6&apos;s encrypted Linux VPS relay attaches, Custom /32 Intercept captures and counts packets without forwarding upstream—use <strong>Self-Test Loopback (198.18.0.254/32)</strong> while actively playing Genshin.
+          Note: Custom /32 Intercept inspects Wintun ring-buffer capture without upstream forwarding. Choose <strong>Encrypted VPS Relay</strong> (or connect via the Encrypted Relay card above) to forward /32 traffic over ChaCha20-Poly1305.
         </div>
       )}
 

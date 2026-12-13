@@ -7,6 +7,7 @@ pub mod icmp_prober;
 pub mod ip_packet;
 pub mod process_radar;
 pub mod region_classifier;
+pub mod relay_client;
 pub mod route_manager;
 pub mod server_locator;
 pub mod split_tunnel;
@@ -47,6 +48,7 @@ pub use process_radar::{is_process_elevated, ProcessRadar};
 pub use region_classifier::{
     AsyncIpApiEnricher, DefaultEndpointClassifier, GeoEnricher, OfflineNoopEnricher,
 };
+pub use relay_client::EncryptedRelayClient;
 pub use route_manager::{
     inspect_physical_egress, remove_host_split_route, validate_split_route_target,
     DEFAULT_TUNNEL_IPV4, DEFAULT_TUNNEL_METRIC, DEFAULT_TUNNEL_MTU, LOOPBACK_VERIFY_TARGET_IPV4,
@@ -57,8 +59,9 @@ pub use tcp_inspector::WindowsTcpInspector;
 pub use traceroute::{build_traceroute_report, IcmpRouteTracer};
 pub use traits::{
     ClassifiedEndpoint, DispatchDnsBenchmarker, EndpointClassifier, LatencyProber, ProbeOutcome,
-    ProbeStrategy, ProcessScanner, QosPolicyController, RawTcpSocket, RawUdpFlow, RouteTracer,
-    SplitTunnelController, TcpSocketInspector, TunnelPacketForwarder, UdpFlowTracker,
+    ProbeStrategy, ProcessScanner, QosPolicyController, RawTcpSocket, RawUdpFlow,
+    RelayConnectRequest, RelayTunnelController, RouteTracer, SplitTunnelController,
+    TcpSocketInspector, TunnelPacketForwarder, UdpFlowTracker,
 };
 pub use udp_etw::{EtwUdpMonitor, UdpFlowAggregator, UdpPacketSample};
 pub use windows_qos::{

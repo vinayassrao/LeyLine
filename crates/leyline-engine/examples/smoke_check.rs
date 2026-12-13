@@ -3,9 +3,10 @@ use std::thread::sleep;
 use std::time::Duration;
 
 use leyline_engine::{
-    DiagnosticsCoordinator, LatencyProber, ProbeStrategy, TcpSocketInspector, WindowsIcmpProber,
-    WindowsTcpInspector,
+    DiagnosticsCoordinator, LatencyProber, ProbeStrategy, RelayConnectRequest, TcpSocketInspector,
+    WindowsIcmpProber, WindowsTcpInspector,
 };
+use leyline_shared::StealthProfile;
 
 fn main()
 {
@@ -63,4 +64,27 @@ fn main()
         snapshot.split_tunnel.egress_guard.unicast_if_bound,
         snapshot.split_tunnel.egress_guard.detail
     );
+
+    let relay_status = coord
+        .connect_relay_tunnel(
+            RelayConnectRequest
+            {
+                endpoint: None,
+                psk: "leyline-smoke-psk-2026".to_string(),
+                stealth_profile: StealthProfile::QuicMasque443,
+                use_local_test_relay: true,
+            },
+            false,
+            None,
+        )
+        .expect("local encrypted relay self-test should connect cleanly");
+    println!(
+        "[smoke] relay_state={:?} profile={:?} endpoint={:?} rtt={:?}ms detail=\"{}\"",
+        relay_status.state,
+        relay_status.stealth_profile,
+        relay_status.endpoint,
+        relay_status.relay_rtt_ms,
+        relay_status.detail
+    );
+    let _ = coord.disconnect_relay_tunnel();
 }

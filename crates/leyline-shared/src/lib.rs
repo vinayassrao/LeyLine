@@ -258,7 +258,7 @@ pub struct TracerouteReport
     pub hops: Vec<TracerouteHop>,
 }
 
-/// Combined Day 5 snapshot pushed to the desktop UI and system tray.
+/// Combined Day 6 snapshot pushed to the desktop UI and system tray.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DiagnosticsSnapshot
@@ -271,6 +271,7 @@ pub struct DiagnosticsSnapshot
     pub dns_benchmark: Option<DnsBenchmarkReport>,
     pub dns_benchmark_running: bool,
     pub split_tunnel: SplitTunnelStatus,
+    pub relay: RelayTunnelStatus,
 }
 
 /// Operating mode for Leyline's Wintun Layer-3 split-tunnel adapter.
@@ -280,8 +281,71 @@ pub enum SplitTunnelMode
 {
     /// Routes a safe test `/32` IP (`198.18.0.254`) into Wintun and echoes ICMP in userspace.
     VerifyLoopback,
-    /// Routes a user-selected `/32` destination IP into Wintun (ready for Day 6 relay transport).
+    /// Encrypts `/32` Wintun packets with ChaCha20-Poly1305 and forwards them via a `leyline-relay` node.
+    EncryptedRelay,
+    /// Routes a user-selected `/32` destination IP into Wintun without upstream forwarding.
     CustomRoute,
+}
+
+/// Wire framing profile for the encrypted UDP tunnel (`Standard` vs DPI-resistant `QuicMasque443`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StealthProfile
+{
+    Standard,
+    QuicMasque443,
+}
+
+impl StealthProfile
+{
+    pub const fn label(self) -> &'static str
+    {
+        match self
+        {
+            Self::Standard => "Standard Wire",
+            Self::QuicMasque443 => "QUIC/MASQUE :443 Stealth",
+        }
+    }
+
+    pub const fn default_port(self) -> u16
+    {
+        match self
+        {
+            Self::Standard => 51820,
+            Self::QuicMasque443 => 443,
+        }
+    }
+}
+
+/// Connection lifecycle state for the Day 6 ChaCha20-Poly1305 encrypted UDP relay client.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayConnectionState
+{
+    Disconnected,
+    Handshaking,
+    Connected,
+    Error,
+}
+
+/// Live telemetry for the Day 6 encrypted UDP relay session.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayTunnelStatus
+{
+    pub state: RelayConnectionState,
+    pub endpoint: Option<String>,
+    pub using_local_test_relay: bool,
+    pub stealth_profile: StealthProfile,
+    pub session_id: Option<u32>,
+    pub relay_rtt_ms: Option<f64>,
+    pub frames_tx: u64,
+    pub frames_rx: u64,
+    pub bytes_tx: u64,
+    pub bytes_rx: u64,
+    pub replay_drops: u64,
+    pub detail: String,
+    pub updated_at_unix_ms: u64,
 }
 
 /// Single `/32` (or `/128`) host route injected into the Windows IP forwarding table.
