@@ -1,9 +1,12 @@
 use std::collections::HashMap;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
-use leyline_protocol::{DirectionalSessionKeys, ReplayWindow};
+use leyline_protocol::{
+    CausalFecDecoder, CausalFecEncoder, DirectionalSessionKeys, ReplayWindow,
+    SELF_TEST_VERIFY_IPV4,
+};
 
 pub const MAX_SESSIONS: usize = 512;
 pub const MAX_FLOWS_PER_SESSION: usize = 64;
@@ -70,9 +73,68 @@ pub struct SessionEntry
     pub server_nonce: [u8; 16],
     pub keys: DirectionalSessionKeys,
     pub replay: ReplayWindow,
+    pub fec_decoder: CausalFecDecoder,
+    pub fec_encoder: CausalFecEncoder,
+    pub uses_sequenced_frames: bool,
+    pub downstream_fec_enabled: bool,
     pub tx_seq: u64,
+    pub downstream_pkt_id: u64,
     pub last_seen: Instant,
     pub flows: HashMap<FlowKey, UpstreamUdpFlow>,
+}
+
+/// Measures second-leg RTT from the relay server to a public game target IP:port.
+/// Treats an immediate TCP RST (`ConnectionRefused`) as a valid 1-RTT response.
+pub fn measure_second_leg_target_rtt(
+    target_ip: Ipv4Addr,
+    target_port: u16,
+    allow_loopback_for_test: bool,
+    simulated_target_rtt_ms: u16,
+) -> Option<u32>
+{
+    if target_ip == SELF_TEST_VERIFY_IPV4
+    {
+        let base_us = if simulated_target_rtt_ms > 0
+        {
+            u32::from(simulated_target_rtt_ms) * 1000
+        }
+        else
+        {
+            450
+        };
+        return Some(base_us);
+    }
+
+    if !is_allowed_upstream_target(target_ip, allow_loopback_for_test)
+    {
+        return None;
+    }
+
+    let port = if target_port == 0
+    {
+        443
+    }
+    else
+    {
+        target_port
+    };
+    let addr = SocketAddr::V4(SocketAddrV4::new(target_ip, port));
+    let start = Instant::now();
+    let reachable = match TcpStream::connect_timeout(&addr, Duration::from_millis(550))
+    {
+        Ok(_) => true,
+        Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => true,
+        Err(_) => false,
+    };
+
+    if !reachable
+    {
+        return None;
+    }
+
+    let extra_us = u32::from(simulated_target_rtt_ms) * 1000;
+    let measured_us = (start.elapsed().as_micros() as u32).max(100);
+    Some(measured_us.saturating_add(extra_us))
 }
 
 pub fn next_tx_seq(tx_seq: &mut u64) -> Option<u64>

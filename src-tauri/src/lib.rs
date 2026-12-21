@@ -6,7 +6,7 @@ use leyline_engine::{
     flush_windows_dns_cache, DiagnosticsCoordinator, RelayConnectRequest, DEFAULT_GAMING_DSCP,
 };
 use leyline_shared::{
-    DiagnosticsSnapshot, ServerHealthStatus, SplitTunnelMode, StealthProfile,
+    DiagnosticsSnapshot, RedundancyMode, ServerHealthStatus, SplitTunnelMode, StealthProfile,
 };
 use tauri::{
     menu::{Menu, MenuItem},
@@ -275,6 +275,100 @@ fn ping_relay_tunnel(state: State<'_, AppState>) -> Result<String, String>
 }
 
 #[tauri::command]
+fn set_redundancy_mode(
+    state: State<'_, AppState>,
+    mode: RedundancyMode,
+) -> Result<DiagnosticsSnapshot, String>
+{
+    let mut guard = state
+        .coordinator
+        .lock()
+        .map_err(|_| "Failed to acquire diagnostics coordinator lock".to_string())?;
+    guard.set_redundancy_mode(mode);
+    Ok(guard.tick())
+}
+
+#[tauri::command]
+fn upsert_relay_node(
+    state: State<'_, AppState>,
+    label: String,
+    endpoint: String,
+    psk: Option<String>,
+    stealth_profile: Option<StealthProfile>,
+) -> Result<DiagnosticsSnapshot, String>
+{
+    let profile = stealth_profile.unwrap_or(StealthProfile::QuicMasque443);
+    let addr = parse_optional_socket_addr(Some(endpoint), profile.default_port())?
+        .ok_or_else(|| "Enter a valid relay endpoint (e.g. 203.0.113.10:443)".to_string())?;
+
+    let mut guard = state
+        .coordinator
+        .lock()
+        .map_err(|_| "Failed to acquire diagnostics coordinator lock".to_string())?;
+    guard
+        .upsert_relay_node(label, addr, psk.unwrap_or_default(), profile)
+        .map_err(|e| e.to_string())?;
+    Ok(guard.tick())
+}
+
+#[tauri::command]
+fn remove_relay_node(
+    state: State<'_, AppState>,
+    node_id: String,
+) -> Result<DiagnosticsSnapshot, String>
+{
+    let mut guard = state
+        .coordinator
+        .lock()
+        .map_err(|_| "Failed to acquire diagnostics coordinator lock".to_string())?;
+    guard
+        .remove_relay_node(&node_id)
+        .map_err(|e| e.to_string())?;
+    Ok(guard.tick())
+}
+
+#[tauri::command]
+fn seed_simulated_relay_mesh(state: State<'_, AppState>) -> Result<DiagnosticsSnapshot, String>
+{
+    let mut guard = state
+        .coordinator
+        .lock()
+        .map_err(|_| "Failed to acquire diagnostics coordinator lock".to_string())?;
+    guard
+        .seed_simulated_relay_mesh()
+        .map_err(|e| e.to_string())?;
+    Ok(guard.tick())
+}
+
+#[tauri::command]
+fn probe_relay_nodes(state: State<'_, AppState>) -> Result<(), String>
+{
+    let guard = state
+        .coordinator
+        .lock()
+        .map_err(|_| "Failed to acquire diagnostics coordinator lock".to_string())?;
+    guard.trigger_route_optimizer_probe()
+}
+
+#[tauri::command]
+fn connect_best_relay_node(
+    state: State<'_, AppState>,
+    attach_wintun_route: Option<bool>,
+    route_target_ip: Option<String>,
+) -> Result<DiagnosticsSnapshot, String>
+{
+    let parsed_route_ip = parse_optional_ip(route_target_ip, "best relay /32 route target")?;
+    let mut guard = state
+        .coordinator
+        .lock()
+        .map_err(|_| "Failed to acquire diagnostics coordinator lock".to_string())?;
+    let _ = guard
+        .connect_best_relay_node(attach_wintun_route.unwrap_or(false), parsed_route_ip)
+        .map_err(|e| e.to_string())?;
+    Ok(guard.tick())
+}
+
+#[tauri::command]
 fn minimize_to_tray(app: AppHandle) -> Result<(), String>
 {
     if let Some(window) = app.get_webview_window("main")
@@ -444,6 +538,12 @@ pub fn run()
             connect_relay_tunnel,
             disconnect_relay_tunnel,
             ping_relay_tunnel,
+            set_redundancy_mode,
+            upsert_relay_node,
+            remove_relay_node,
+            seed_simulated_relay_mesh,
+            probe_relay_nodes,
+            connect_best_relay_node,
             minimize_to_tray
         ])
         .build(tauri::generate_context!())

@@ -1,11 +1,12 @@
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
 use leyline_shared::{
     DiagnosticsSnapshot, DiscoveredEndpoint, DnsBenchmarkReport, GenshinRegion, ProbeMethod,
-    QosPolicyStatus, RelayConnectionState, RelayTunnelStatus, ServerLocatorSnapshot,
-    SplitTunnelMode, SplitTunnelStatus, TracerouteReport, TransportProtocol,
+    QosPolicyStatus, RedundancyMode, RelayConnectionState, RelayNodeSpec, RelayTunnelStatus,
+    ServerLocatorSnapshot, SplitTunnelMode, SplitTunnelStatus, StealthProfile, TracerouteReport,
+    TransportProtocol,
 };
 
 use crate::current_unix_ms;
@@ -17,12 +18,14 @@ use crate::error::EngineError;
 use crate::icmp_prober::WindowsIcmpProber;
 use crate::relay_client::EncryptedRelayClient;
 use crate::route_manager::LOOPBACK_VERIFY_TARGET_IPV4;
+use crate::route_optimizer::MultiNodeRouteOptimizer;
 use crate::server_locator::ServerLocator;
 use crate::split_tunnel::WindowsSplitTunnelController;
 use crate::traceroute::IcmpRouteTracer;
 use crate::traits::{
-    DispatchDnsBenchmarker, LatencyProber, ProbeOutcome, ProbeStrategy, QosPolicyController,
-    RelayConnectRequest, RelayTunnelController, RouteTracer, SplitTunnelController,
+    DirectLinkBaseline, DispatchDnsBenchmarker, LatencyProber, ProbeOutcome, ProbeStrategy,
+    QosPolicyController, RelayConnectRequest, RelayTunnelController, RouteOptimizerController,
+    RouteTracer, SplitTunnelController,
 };
 use crate::windows_qos::WindowsQosManager;
 
@@ -78,9 +81,10 @@ impl FallbackProbe
     }
 }
 
-/// Dependency-inverted Day 6 coordinator combining server discovery, 1Hz latency probing,
+/// Dependency-inverted Day 7 coordinator combining server discovery, 1Hz latency probing,
 /// Green/Yellow/Red health evaluation, traceroutes, Windows QoS/DSCP, dispatch DNS benchmarks,
-/// Wintun Layer-3 `/32` split-tunneling, and ChaCha20-Poly1305 encrypted UDP relay transport.
+/// Wintun Layer-3 `/32` split-tunneling, ChaCha20-Poly1305 UDP relay transport, and Multi-Node
+/// Paris-flow route optimization with adaptive Tetrys FEC & Dual-Path replication.
 pub struct DiagnosticsCoordinator
 {
     locator: ServerLocator,
@@ -90,6 +94,7 @@ pub struct DiagnosticsCoordinator
     dns_bench: Arc<dyn DispatchDnsBenchmarker>,
     split_tunnel: Arc<dyn SplitTunnelController>,
     relay: Arc<dyn RelayTunnelController>,
+    optimizer: Arc<dyn RouteOptimizerController>,
     tracker: PingHistoryTracker,
     custom_target: Option<ProbeTarget>,
     trace_state: Arc<Mutex<TraceWorkerState>>,
@@ -97,11 +102,13 @@ pub struct DiagnosticsCoordinator
     qos_status: QosPolicyStatus,
     last_active_region: GenshinRegion,
     last_candidate_game_ip: Option<IpAddr>,
+    last_candidate_game_port: u16,
     last_auto_traced_ip: Option<IpAddr>,
     edge_fallback: Option<FallbackProbe>,
     consecutive_direct_timeouts: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 impl DiagnosticsCoordinator
 {
     pub fn new(
@@ -112,6 +119,7 @@ impl DiagnosticsCoordinator
         dns_bench: Arc<dyn DispatchDnsBenchmarker>,
         split_tunnel: Arc<dyn SplitTunnelController>,
         relay: Arc<dyn RelayTunnelController>,
+        optimizer: Arc<dyn RouteOptimizerController>,
     ) -> Self
     {
         let initial_qos = qos.inspect_status();
@@ -124,6 +132,7 @@ impl DiagnosticsCoordinator
             dns_bench,
             split_tunnel,
             relay,
+            optimizer,
             tracker: PingHistoryTracker::new(),
             custom_target: None,
             trace_state: Arc::new(Mutex::new(TraceWorkerState::default())),
@@ -131,6 +140,7 @@ impl DiagnosticsCoordinator
             qos_status: initial_qos,
             last_active_region: GenshinRegion::Unknown,
             last_candidate_game_ip: None,
+            last_candidate_game_port: 0,
             last_auto_traced_ip: None,
             edge_fallback: None,
             consecutive_direct_timeouts: 0,
@@ -149,6 +159,8 @@ impl DiagnosticsCoordinator
         let relay_concrete = Arc::new(EncryptedRelayClient::new(Arc::clone(&split_tunnel)));
         split_tunnel_concrete.set_relay_forwarder(relay_concrete.forwarder());
         let relay: Arc<dyn RelayTunnelController> = relay_concrete;
+        let optimizer: Arc<dyn RouteOptimizerController> =
+            Arc::new(MultiNodeRouteOptimizer::new());
 
         Self::new(
             ServerLocator::windows_default(),
@@ -158,6 +170,7 @@ impl DiagnosticsCoordinator
             dns_bench,
             split_tunnel,
             relay,
+            optimizer,
         )
     }
 
@@ -350,11 +363,91 @@ impl DiagnosticsCoordinator
         ))
     }
 
-    /// Cleanly tears down all `/32` split-tunnel routes and active relay sessions before application exit.
+    /// Cleanly tears down all `/32` split-tunnel routes, active relay sessions, and simulated mesh nodes.
     pub fn shutdown_all(&self)
     {
         let _ = self.split_tunnel.stop_tunnel();
         let _ = self.relay.disconnect();
+        self.optimizer.shutdown();
+    }
+
+    /// Updates the anti-packet-loss redundancy mode (`Adaptive`, `Off`, `CausalFec`, `DualPath`).
+    pub fn set_redundancy_mode(&self, mode: RedundancyMode)
+    {
+        self.relay.set_redundancy_mode(mode);
+    }
+
+    /// Registers or updates a candidate Linux VPS relay node in the Multi-Node Route Optimizer.
+    pub fn upsert_relay_node(
+        &self,
+        label: String,
+        endpoint: SocketAddr,
+        psk: String,
+        stealth_profile: StealthProfile,
+    ) -> Result<RelayNodeSpec, EngineError>
+    {
+        self.optimizer
+            .upsert_node(label, endpoint, psk, stealth_profile)
+    }
+
+    /// Removes a candidate relay node from the Multi-Node Route Optimizer.
+    pub fn remove_relay_node(&self, node_id: &str) -> Result<(), EngineError>
+    {
+        self.optimizer.remove_node(node_id)
+    }
+
+    /// Seeds a live 3-node simulated local relay mesh on `127.0.0.1` and launches a Paris-flow benchmark.
+    pub fn seed_simulated_relay_mesh(&self) -> Result<Vec<RelayNodeSpec>, EngineError>
+    {
+        let specs = self.optimizer.seed_local_simulated_mesh()?;
+        let _ = self
+            .optimizer
+            .trigger_benchmark(self.current_direct_baseline());
+        Ok(specs)
+    }
+
+    /// Launches an asynchronous Paris-flow two-leg benchmark across all registered relay nodes.
+    pub fn trigger_route_optimizer_probe(&self) -> Result<(), String>
+    {
+        self.optimizer
+            .trigger_benchmark(self.current_direct_baseline())
+    }
+
+    /// Connects `EncryptedRelayClient` to the top-ranked (`Primary`) relay node selected by the optimizer.
+    pub fn connect_best_relay_node(
+        &self,
+        attach_wintun_route: bool,
+        explicit_route_ip: Option<IpAddr>,
+    ) -> Result<String, EngineError>
+    {
+        let (label, req) = self.optimizer.best_connect_request()?;
+        let status = self.connect_relay_tunnel(req, attach_wintun_route, explicit_route_ip)?;
+        let ep = status.endpoint.unwrap_or_else(|| "relay".to_string());
+        Ok(format!(
+            "Connected to top-ranked relay '{label}' ({ep}) via {}",
+            status.stealth_profile.label()
+        ))
+    }
+
+    fn current_direct_baseline(&self) -> DirectLinkBaseline
+    {
+        let lat = self.tracker.snapshot();
+        let target_ipv4 = self
+            .last_candidate_game_ip
+            .or_else(|| self.tracker.current_target().map(|t| t.ip))
+            .and_then(|ip| match ip
+            {
+                IpAddr::V4(v4) => Some(v4),
+                IpAddr::V6(_) => None,
+            });
+        DirectLinkBaseline
+        {
+            target_ipv4,
+            target_port: self.last_candidate_game_port,
+            rtt_ms: lat.avg_rtt_ms.or(lat.current_rtt_ms),
+            jitter_ms: lat.jitter_ms,
+            loss_pct: lat.packet_loss_pct,
+        }
     }
 
     /// Applies OS-layer Windows QoS / DSCP priority rules for Genshin Impact executables.
@@ -477,6 +570,11 @@ impl DiagnosticsCoordinator
             .active_game_server
             .as_ref()
             .and_then(|ep| ep.remote_addr.parse::<IpAddr>().ok());
+        self.last_candidate_game_port = locator_snapshot
+            .active_game_server
+            .as_ref()
+            .map(|ep| ep.remote_port)
+            .unwrap_or(0);
         let primary_target = self.select_probe_target(&locator_snapshot);
         let probe_target = self.resolve_effective_target(primary_target.clone());
         self.tracker.sync_target(probe_target.clone());
@@ -529,6 +627,29 @@ impl DiagnosticsCoordinator
         }
 
         let latency = self.tracker.snapshot();
+        let stressed = latency.packet_loss_pct > 0.5 || latency.jitter_ms.is_some_and(|j| j > 12.0);
+        self.relay.set_link_stressed(stressed);
+
+        let target_ipv4 = self
+            .last_candidate_game_ip
+            .or_else(|| primary_target.as_ref().map(|t| t.ip))
+            .and_then(|ip| match ip
+            {
+                IpAddr::V4(v4) => Some(v4),
+                IpAddr::V6(_) => None,
+            });
+        let direct_baseline = DirectLinkBaseline
+        {
+            target_ipv4,
+            target_port: self.last_candidate_game_port,
+            rtt_ms: latency.avg_rtt_ms.or(latency.current_rtt_ms),
+            jitter_ms: latency.jitter_ms,
+            loss_pct: latency.packet_loss_pct,
+        };
+        let optimizer = self
+            .optimizer
+            .status(direct_baseline, self.relay.redundancy_telemetry());
+
         let (traceroute, traceroute_running) =
             self.read_trace_for_target(primary_target.as_ref().or(probe_target.as_ref()));
         let (dns_benchmark, dns_benchmark_running) = self.read_dns_state();
@@ -546,6 +667,7 @@ impl DiagnosticsCoordinator
             dns_benchmark_running,
             split_tunnel,
             relay,
+            optimizer,
         }
     }
 
@@ -1292,6 +1414,7 @@ mod tests
             Arc::new(MockDnsBenchmarker),
             Arc::new(MockSplitTunnel::default()),
             Arc::new(MockRelayController::default()),
+            Arc::new(MultiNodeRouteOptimizer::new()),
         )
     }
 

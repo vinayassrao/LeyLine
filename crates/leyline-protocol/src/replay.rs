@@ -1,9 +1,11 @@
-/// RFC 6479 64-packet sliding anti-replay bitmap window.
+pub const REPLAY_WINDOW_BITS: u64 = 128;
+
+/// RFC 6479 128-packet sliding anti-replay and Dual-Path deduplication bitmap window.
 #[derive(Debug, Default, Clone)]
 pub struct ReplayWindow
 {
     highest_seq: u64,
-    bitmap: u64,
+    bitmap: u128,
     initialized: bool,
 }
 
@@ -14,7 +16,7 @@ impl ReplayWindow
         Self::default()
     }
 
-    /// Validates `seq` against the 64-packet anti-replay window and marks it received if valid.
+    /// Validates `seq` against the 128-packet sliding window and marks it received if valid.
     pub fn check_and_accept(&mut self, seq: u64) -> bool
     {
         if seq == 0
@@ -32,7 +34,7 @@ impl ReplayWindow
         if seq > self.highest_seq
         {
             let shift = seq - self.highest_seq;
-            if shift >= 64
+            if shift >= REPLAY_WINDOW_BITS
             {
                 self.bitmap = 1;
             }
@@ -45,12 +47,12 @@ impl ReplayWindow
         }
 
         let diff = self.highest_seq - seq;
-        if diff >= 64
+        if diff >= REPLAY_WINDOW_BITS
         {
             return false;
         }
 
-        let mask = 1u64 << diff;
+        let mask = 1u128 << diff;
         if (self.bitmap & mask) != 0
         {
             return false;

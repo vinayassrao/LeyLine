@@ -1,3 +1,5 @@
+use std::net::Ipv4Addr;
+
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce, Tag};
 use leyline_shared::StealthProfile;
@@ -5,6 +7,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
 use crate::crypto::{fill_random, MasterKey};
+use crate::fec::CausalFecParity;
 use crate::ProtocolError;
 
 const KIND_CLIENT_HELLO: u8 = 0xA1;
@@ -28,6 +31,29 @@ pub enum TransportFrame
     ProbePong(u64),
     /// Stateless keepalive maintaining NAT/CGNAT/NAT64 bindings.
     Keepalive,
+    /// Sequenced Layer-3 IPv4 packet used for Dual-Path deduplication and Tetrys causal FEC.
+    SequencedIpv4
+    {
+        pkt_id: u64,
+        request_downstream_fec: bool,
+        packet: Vec<u8>,
+    },
+    /// Causal sliding-window parity frame (`0 ms` source delay) recovering single erasures.
+    FecParity(CausalFecParity),
+    /// Encrypted second-leg RTT probe asking the relay to measure latency to a public game IP:port.
+    TargetProbeRequest
+    {
+        probe_id: u32,
+        target_ip: Ipv4Addr,
+        target_port: u16,
+    },
+    /// Second-leg RTT measurement returned from the relay node (`rtt_us` in microseconds).
+    TargetProbeResponse
+    {
+        probe_id: u32,
+        reachable: bool,
+        rtt_us: u32,
+    },
 }
 
 impl TransportFrame
@@ -40,6 +66,10 @@ impl TransportFrame
             Self::ProbePing(_) => (0x02u8, 8),
             Self::ProbePong(_) => (0x03u8, 8),
             Self::Keepalive => (0x04u8, 0),
+            Self::SequencedIpv4 { packet, .. } => (0x05u8, 9 + packet.len()),
+            Self::FecParity(p) => (0x06u8, 11 + p.xor_payload.len()),
+            Self::TargetProbeRequest { .. } => (0x07u8, 10),
+            Self::TargetProbeResponse { .. } => (0x08u8, 9),
         };
 
         let mut buf = Vec::with_capacity(2 + usize::from(pad_len) + body_len);
@@ -56,6 +86,46 @@ impl TransportFrame
             Self::DataIpv4(pkt) => buf.extend_from_slice(pkt),
             Self::ProbePing(ts) | Self::ProbePong(ts) => buf.extend_from_slice(&ts.to_be_bytes()),
             Self::Keepalive => {}
+            Self::SequencedIpv4
+            {
+                pkt_id,
+                request_downstream_fec,
+                packet,
+            } =>
+            {
+                buf.extend_from_slice(&pkt_id.to_be_bytes());
+                buf.push(u8::from(*request_downstream_fec));
+                buf.extend_from_slice(packet);
+            }
+            Self::FecParity(p) =>
+            {
+                buf.extend_from_slice(&p.base_pkt_id.to_be_bytes());
+                buf.push(p.count);
+                buf.extend_from_slice(&p.xor_lengths.to_be_bytes());
+                buf.extend_from_slice(&p.xor_payload);
+            }
+            Self::TargetProbeRequest
+            {
+                probe_id,
+                target_ip,
+                target_port,
+            } =>
+            {
+                buf.extend_from_slice(&probe_id.to_be_bytes());
+                buf.extend_from_slice(&target_ip.octets());
+                buf.extend_from_slice(&target_port.to_be_bytes());
+            }
+            Self::TargetProbeResponse
+            {
+                probe_id,
+                reachable,
+                rtt_us,
+            } =>
+            {
+                buf.extend_from_slice(&probe_id.to_be_bytes());
+                buf.push(u8::from(*reachable));
+                buf.extend_from_slice(&rtt_us.to_be_bytes());
+            }
         }
         Ok(buf)
     }
@@ -96,6 +166,82 @@ impl TransportFrame
                 Ok(Self::ProbePong(u64::from_be_bytes(bytes)))
             }
             0x04 => Ok(Self::Keepalive),
+            0x05 =>
+            {
+                if body.len() < 10
+                {
+                    return Err(ProtocolError::MalformedPacket(
+                        "Truncated SequencedIpv4 frame".to_string(),
+                    ));
+                }
+                let pkt_id = u64::from_be_bytes([
+                    body[0], body[1], body[2], body[3], body[4], body[5], body[6], body[7],
+                ]);
+                let request_downstream_fec = body[8] != 0;
+                Ok(Self::SequencedIpv4
+                {
+                    pkt_id,
+                    request_downstream_fec,
+                    packet: body[9..].to_vec(),
+                })
+            }
+            0x06 =>
+            {
+                if body.len() < 12
+                {
+                    return Err(ProtocolError::MalformedPacket(
+                        "Truncated FecParity frame".to_string(),
+                    ));
+                }
+                let base_pkt_id = u64::from_be_bytes([
+                    body[0], body[1], body[2], body[3], body[4], body[5], body[6], body[7],
+                ]);
+                let count = body[8];
+                let xor_lengths = u16::from_be_bytes([body[9], body[10]]);
+                Ok(Self::FecParity(CausalFecParity
+                {
+                    base_pkt_id,
+                    count,
+                    xor_lengths,
+                    xor_payload: body[11..].to_vec(),
+                }))
+            }
+            0x07 =>
+            {
+                if body.len() != 10
+                {
+                    return Err(ProtocolError::MalformedPacket(
+                        "Invalid TargetProbeRequest length".to_string(),
+                    ));
+                }
+                let probe_id = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+                let target_ip = Ipv4Addr::new(body[4], body[5], body[6], body[7]);
+                let target_port = u16::from_be_bytes([body[8], body[9]]);
+                Ok(Self::TargetProbeRequest
+                {
+                    probe_id,
+                    target_ip,
+                    target_port,
+                })
+            }
+            0x08 =>
+            {
+                if body.len() != 9
+                {
+                    return Err(ProtocolError::MalformedPacket(
+                        "Invalid TargetProbeResponse length".to_string(),
+                    ));
+                }
+                let probe_id = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+                let reachable = body[4] != 0;
+                let rtt_us = u32::from_be_bytes([body[5], body[6], body[7], body[8]]);
+                Ok(Self::TargetProbeResponse
+                {
+                    probe_id,
+                    reachable,
+                    rtt_us,
+                })
+            }
             other => Err(ProtocolError::MalformedPacket(format!(
                 "Unknown inner frame code {other:#x}"
             ))),
@@ -510,10 +656,15 @@ pub fn encode_transport_frame(
         StealthProfile::QuicMasque443 => Some(build_quic_short_prefix(Some(quic_dcid))?),
     };
 
-    // Randomize keepalive/probe frame lengths in stealth mode while keeping DataIpv4 zero-pad for MTU headroom.
+    // Randomize keepalive/probe frame lengths in stealth mode while keeping data/FEC zero-pad for MTU headroom.
     let pad_len = match (profile, frame)
     {
-        (StealthProfile::QuicMasque443, TransportFrame::DataIpv4(_)) => 0,
+        (
+            StealthProfile::QuicMasque443,
+            TransportFrame::DataIpv4(_)
+            | TransportFrame::SequencedIpv4 { .. }
+            | TransportFrame::FecParity(_),
+        ) => 0,
         (StealthProfile::QuicMasque443, _) => stealth_random_pad_len()?,
         (StealthProfile::Standard, _) => 0,
     };

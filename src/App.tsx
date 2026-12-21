@@ -12,9 +12,17 @@ import {
   RelayTunnelCard,
   type RelayConnectOptions,
 } from "./components/RelayTunnelCard";
+import {
+  RouteOptimizerCard,
+  type UpsertRelayNodeInput,
+} from "./components/RouteOptimizerCard";
 import { SplitTunnelCard } from "./components/SplitTunnelCard";
 import { TracerouteCard } from "./components/TracerouteCard";
-import type { DiagnosticsSnapshot, SplitTunnelMode } from "./types/leyline";
+import type {
+  DiagnosticsSnapshot,
+  RedundancyMode,
+  SplitTunnelMode,
+} from "./types/leyline";
 
 export default function App()
 {
@@ -24,6 +32,7 @@ export default function App()
   const [qosBusy, setQosBusy] = useState(false);
   const [tunnelBusy, setTunnelBusy] = useState(false);
   const [relayBusy, setRelayBusy] = useState(false);
+  const [optimizerBusy, setOptimizerBusy] = useState(false);
   const [dnsFlushMsg, setDnsFlushMsg] = useState<string | null>(null);
   const [tunnelLoopbackMsg, setTunnelLoopbackMsg] = useState<string | null>(null);
   const [relayPingMsg, setRelayPingMsg] = useState<string | null>(null);
@@ -255,6 +264,96 @@ export default function App()
     }
   };
 
+  const handleSetRedundancyMode = async (mode: RedundancyMode) =>
+  {
+    setOptimizerBusy(true);
+    try
+    {
+      await runSnapshotCommand("set_redundancy_mode", { mode });
+    }
+    finally
+    {
+      setOptimizerBusy(false);
+    }
+  };
+
+  const handleSeedSimulatedMesh = async () =>
+  {
+    setOptimizerBusy(true);
+    try
+    {
+      await runSnapshotCommand("seed_simulated_relay_mesh");
+    }
+    finally
+    {
+      setOptimizerBusy(false);
+    }
+  };
+
+  const handleProbeRelayNodes = async () =>
+  {
+    try
+    {
+      await invoke("probe_relay_nodes");
+      void refreshNow();
+    }
+    catch (err)
+    {
+      setError(toErrorMessage(err));
+    }
+  };
+
+  const handleConnectBestNode = async (
+    attachWintunRoute: boolean,
+    routeTargetIp: string | null
+  ) =>
+  {
+    setOptimizerBusy(true);
+    setRelayPingMsg(null);
+    try
+    {
+      await runSnapshotCommand("connect_best_relay_node", {
+        attachWintunRoute,
+        routeTargetIp,
+      });
+    }
+    finally
+    {
+      setOptimizerBusy(false);
+    }
+  };
+
+  const handleUpsertRelayNode = async (input: UpsertRelayNodeInput) =>
+  {
+    setOptimizerBusy(true);
+    try
+    {
+      await runSnapshotCommand("upsert_relay_node", {
+        label: input.label,
+        endpoint: input.endpoint,
+        psk: input.psk,
+        stealthProfile: input.stealthProfile,
+      });
+    }
+    finally
+    {
+      setOptimizerBusy(false);
+    }
+  };
+
+  const handleRemoveRelayNode = async (nodeId: string) =>
+  {
+    setOptimizerBusy(true);
+    try
+    {
+      await runSnapshotCommand("remove_relay_node", { nodeId });
+    }
+    finally
+    {
+      setOptimizerBusy(false);
+    }
+  };
+
   const handleMinimizeToTray = async () =>
   {
     try
@@ -296,6 +395,23 @@ export default function App()
         gameDetected={locator?.radar.detected ?? false}
         health={snapshot?.latency.health ?? "unknown"}
         healthReason={snapshot?.latency.healthReason}
+      />
+
+      <RouteOptimizerCard
+        optimizer={snapshot?.optimizer ?? null}
+        splitTunnel={snapshot?.splitTunnel ?? null}
+        activeRelayEndpoint={
+          snapshot?.relay.state === "connected" ? snapshot.relay.endpoint : null
+        }
+        busy={optimizerBusy}
+        onSetRedundancyMode={(mode) => void handleSetRedundancyMode(mode)}
+        onSeedSimulatedMesh={() => void handleSeedSimulatedMesh()}
+        onProbeNodes={() => void handleProbeRelayNodes()}
+        onConnectBestNode={(attach, ip) =>
+          void handleConnectBestNode(attach, ip)
+        }
+        onUpsertNode={(input) => void handleUpsertRelayNode(input)}
+        onRemoveNode={(id) => void handleRemoveRelayNode(id)}
       />
 
       <RelayTunnelCard

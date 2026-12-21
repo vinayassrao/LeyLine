@@ -258,7 +258,7 @@ pub struct TracerouteReport
     pub hops: Vec<TracerouteHop>,
 }
 
-/// Combined Day 6 snapshot pushed to the desktop UI and system tray.
+/// Combined Day 7 snapshot pushed to the desktop UI and system tray.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DiagnosticsSnapshot
@@ -272,6 +272,115 @@ pub struct DiagnosticsSnapshot
     pub dns_benchmark_running: bool,
     pub split_tunnel: SplitTunnelStatus,
     pub relay: RelayTunnelStatus,
+    pub optimizer: RouteOptimizerStatus,
+}
+
+/// User-selected anti-packet-loss redundancy policy for Day 7 encrypted relay traffic.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RedundancyMode
+{
+    /// Zero overhead on clean lines; activates Causal FEC or Dual-Path automatically on loss/jitter spikes.
+    Adaptive,
+    /// Strictly single-stream with 0% extra packet overhead.
+    Off,
+    /// Always emit Tetrys-style causal sliding-window XOR parity frames (`0 ms` source delay).
+    CausalFec,
+    /// Replicate sequenced packets across dual ECMP UDP flow paths into the active relay session.
+    DualPath,
+}
+
+impl RedundancyMode
+{
+    pub const fn label(self) -> &'static str
+    {
+        match self
+        {
+            Self::Adaptive => "Adaptive (0% idle -> FEC / Dual-Path on loss)",
+            Self::Off => "Off (0% overhead)",
+            Self::CausalFec => "Causal Sliding-Window FEC (Tetrys XOR)",
+            Self::DualPath => "Dual-Path ECMP Packet Duplication",
+        }
+    }
+}
+
+/// Effective live redundancy state chosen by the Day 7 adaptive controller.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ActiveRedundancyState
+{
+    CleanSinglePath,
+    CausalFecActive,
+    DualPathActive,
+}
+
+impl ActiveRedundancyState
+{
+    pub const fn label(self) -> &'static str
+    {
+        match self
+        {
+            Self::CleanSinglePath => "Single-Path (0% Overhead)",
+            Self::CausalFecActive => "Causal Sliding-Window FEC Active",
+            Self::DualPathActive => "Dual-Path ECMP Duplication Active",
+        }
+    }
+}
+
+/// Candidate relay node configured in the Day 7 Multi-Node Route Optimizer.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayNodeSpec
+{
+    pub id: String,
+    pub label: String,
+    pub endpoint: String,
+    pub stealth_profile: StealthProfile,
+    pub is_simulated_local: bool,
+}
+
+/// Measured Paris-flow latency, second-leg target RTT, jitter, loss, and composite score for one relay node.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayNodeScore
+{
+    pub id: String,
+    pub label: String,
+    pub endpoint: String,
+    pub stealth_profile: StealthProfile,
+    pub is_simulated_local: bool,
+    pub reachable: bool,
+    pub client_to_relay_rtt_ms: Option<f64>,
+    pub relay_to_target_rtt_ms: Option<f64>,
+    pub estimated_total_rtt_ms: Option<f64>,
+    pub jitter_ms: Option<f64>,
+    pub loss_pct: f64,
+    pub score: Option<f64>,
+    pub role: String,
+}
+
+/// Live Day 7 multi-node route comparison, selection verdict, and FEC / Dual-Path counters.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteOptimizerStatus
+{
+    pub direct_rtt_ms: Option<f64>,
+    pub direct_jitter_ms: Option<f64>,
+    pub direct_loss_pct: f64,
+    pub direct_score: Option<f64>,
+    pub recommended_action: String,
+    pub estimated_improvement_ms: Option<f64>,
+    pub redundancy_mode: RedundancyMode,
+    pub active_redundancy: ActiveRedundancyState,
+    pub primary_node_id: Option<String>,
+    pub backup_node_id: Option<String>,
+    pub fec_frames_tx: u64,
+    pub fec_recoveries: u64,
+    pub dual_path_duplicates_tx: u64,
+    pub dedup_drops: u64,
+    pub probing: bool,
+    pub last_probed_unix_ms: Option<u64>,
+    pub nodes: Vec<RelayNodeScore>,
 }
 
 /// Operating mode for Leyline's Wintun Layer-3 split-tunnel adapter.

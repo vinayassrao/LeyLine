@@ -3,8 +3,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use leyline_shared::{
-    DnsBenchmarkReport, EndpointRole, GeoMetadata, ProbeMethod, QosPolicyStatus, RadarSnapshot,
-    RelayTunnelStatus, SplitTunnelMode, SplitTunnelStatus, StealthProfile, TracerouteReport,
+    ActiveRedundancyState, DnsBenchmarkReport, EndpointRole, GeoMetadata, ProbeMethod,
+    QosPolicyStatus, RadarSnapshot, RedundancyMode, RelayNodeSpec, RelayTunnelStatus,
+    RouteOptimizerStatus, SplitTunnelMode, SplitTunnelStatus, StealthProfile, TracerouteReport,
     TransportProtocol, UdpCaptureStatus,
 };
 
@@ -184,6 +185,18 @@ impl fmt::Debug for RelayConnectRequest
     }
 }
 
+/// Live FEC and Dual-Path packet telemetry read from the encrypted relay client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RedundancyTelemetry
+{
+    pub mode: RedundancyMode,
+    pub active_state: ActiveRedundancyState,
+    pub fec_frames_tx: u64,
+    pub fec_recoveries: u64,
+    pub dual_path_duplicates_tx: u64,
+    pub dedup_drops: u64,
+}
+
 /// Abstraction for managing the encrypted ChaCha20-Poly1305 UDP relay client (DIP/ISP).
 pub trait RelayTunnelController: Send + Sync
 {
@@ -192,4 +205,48 @@ pub trait RelayTunnelController: Send + Sync
     fn disconnect(&self) -> Result<RelayTunnelStatus, EngineError>;
     fn probe_rtt(&self) -> Result<f64, EngineError>;
     fn forwarder(&self) -> Arc<dyn TunnelPacketForwarder>;
+
+    fn set_redundancy_mode(&self, _mode: RedundancyMode) {}
+    fn set_link_stressed(&self, _stressed: bool) {}
+    fn redundancy_telemetry(&self) -> RedundancyTelemetry
+    {
+        RedundancyTelemetry
+        {
+            mode: RedundancyMode::Adaptive,
+            active_state: ActiveRedundancyState::CleanSinglePath,
+            fec_frames_tx: 0,
+            fec_recoveries: 0,
+            dual_path_duplicates_tx: 0,
+            dedup_drops: 0,
+        }
+    }
+}
+
+/// Direct link metrics passed into `RouteOptimizerController` for Direct vs Relay comparison.
+#[derive(Debug, Clone, Copy)]
+pub struct DirectLinkBaseline
+{
+    pub target_ipv4: Option< std::net::Ipv4Addr >,
+    pub target_port: u16,
+    pub rtt_ms: Option<f64>,
+    pub jitter_ms: Option<f64>,
+    pub loss_pct: f64,
+}
+
+/// Abstraction for the Day 7 Multi-Node Route Optimizer & Paris-Flow Relay Prober (DIP/ISP).
+pub trait RouteOptimizerController: Send + Sync
+{
+    fn status(&self, direct: DirectLinkBaseline, red: RedundancyTelemetry) -> RouteOptimizerStatus;
+    fn upsert_node(
+        &self,
+        label: String,
+        endpoint: SocketAddr,
+        psk: String,
+        stealth_profile: StealthProfile,
+    ) -> Result<RelayNodeSpec, EngineError>;
+    fn remove_node(&self, node_id: &str) -> Result<(), EngineError>;
+    fn seed_local_simulated_mesh(&self) -> Result<Vec<RelayNodeSpec>, EngineError>;
+    fn trigger_benchmark(&self, direct: DirectLinkBaseline) -> Result<(), String>;
+    fn best_connect_request(&self) -> Result<(String, RelayConnectRequest), EngineError>;
+    fn shutdown(&self) {}
 }

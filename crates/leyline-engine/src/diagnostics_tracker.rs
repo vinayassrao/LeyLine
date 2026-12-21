@@ -175,32 +175,26 @@ impl PingHistoryTracker
     }
 }
 
+/// Computes mean consecutive absolute RTT delta (jitter) across raw RTT values in milliseconds.
+pub fn compute_jitter_from_rtts(rtts_ms: &[f64]) -> Option<f64>
+{
+    if rtts_ms.len() < 2
+    {
+        return None;
+    }
+    let mut sum_deltas = 0.0;
+    for pair in rtts_ms.windows(2)
+    {
+        sum_deltas += (pair[1] - pair[0]).abs();
+    }
+    Some(sum_deltas / ((rtts_ms.len() - 1) as f64))
+}
+
 /// Computes mean consecutive absolute RTT delta (jitter) across successful samples.
 pub fn compute_jitter_ms(samples: &[PingSample]) -> Option<f64>
 {
-    let mut deltas = Vec::new();
-    let mut prev: Option<f64> = None;
-
-    for sample in samples
-    {
-        if let Some(rtt) = sample.rtt_ms
-        {
-            if let Some(p) = prev
-            {
-                deltas.push((rtt - p).abs());
-            }
-            prev = Some(rtt);
-        }
-    }
-
-    if deltas.is_empty()
-    {
-        None
-    }
-    else
-    {
-        Some(deltas.iter().sum::<f64>() / deltas.len() as f64)
-    }
+    let rtts: Vec<f64> = samples.iter().filter_map(|s| s.rtt_ms).collect();
+    compute_jitter_from_rtts(&rtts)
 }
 
 /// Evaluates Green / Yellow / Red server health from RTT, jitter, and packet loss.

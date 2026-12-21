@@ -30,5 +30,5 @@ pnpm tauri dev
 - **Day 4 (Done):** Local Windows QoS / DSCP priority (`NetQosPolicy`) & uncached RFC 1035 HoYoverse dispatch DNS benchmarking
 - **Day 5 (Done):** Anti-cheat-safe `Wintun` Layer-3 virtual adapter, `/32` split-tunneling (`CreateIpForwardEntry2`), `464XLAT` metric precedence & `IP_UNICAST_IF` loop guard
 - **Day 6 (Done):** Rust Linux VPS relay server (`ChaCha20-Poly1305` UDP + `recvmmsg`/GSO + `tc cake`) & optional stealth profile (`MASQUE` / `AmneziaWG`-style)
-- **Day 7:** Multi-node route optimizer, Paris-flow relay probing, causal sliding-window FEC (`Tetrys`) & conditional dual-path packet duplication
+- **Day 7 (Done):** Multi-node route optimizer, Paris-flow relay probing, causal sliding-window FEC (`Tetrys`) & conditional dual-path packet duplication
 - **Day 8:** Auto-boost tray mode, fail-safe route cleanup, full UI overhaul, licensing & third-party compliance (`LICENSE` / EULA + `NOTICE`), and Windows installer

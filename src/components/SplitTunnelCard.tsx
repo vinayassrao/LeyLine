@@ -197,7 +197,7 @@ export function SplitTunnelCard({
             {tunnel?.tunnelIp ?? "10.66.66.2/24 (Standby)"}
           </div>
           <div className="text-[11px] text-slate-500 mt-0.5">
-            MTU {tunnel?.mtu ?? 1340} · Metric {tunnel?.interfaceMetric ?? 5}
+            MTU {tunnel?.mtu ?? 1320} · Metric {tunnel?.interfaceMetric ?? 5}
           </div>
         </div>
 

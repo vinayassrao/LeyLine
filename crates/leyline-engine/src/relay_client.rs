@@ -1,23 +1,26 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use leyline_protocol::{
     decode_server_hello, decode_transport_frame, derive_master_key, derive_session_keys,
-    encode_client_hello, encode_transport_frame, fill_random, DirectionalSessionKeys, MasterKey,
-    ReplayWindow, TransportFrame, DEFAULT_DEV_PSK,
+    encode_client_hello, encode_transport_frame, fill_random, CausalFecDecoder, CausalFecEncoder,
+    DirectionalSessionKeys, MasterKey, ReplayWindow, TransportFrame, DEFAULT_DEV_PSK,
 };
 use leyline_relay::{spawn_relay_server, RelayConfig, RunningRelayHandle};
-use leyline_shared::{RelayConnectionState, RelayTunnelStatus, StealthProfile};
+use leyline_shared::{
+    ActiveRedundancyState, RedundancyMode, RelayConnectionState, RelayTunnelStatus, StealthProfile,
+};
 
 use crate::egress_socket::open_physical_bound_udp_socket;
 use crate::error::EngineError;
 use crate::route_manager::inspect_physical_egress;
 use crate::traits::{
-    RelayConnectRequest, RelayTunnelController, SplitTunnelController, TunnelPacketForwarder,
+    RedundancyTelemetry, RelayConnectRequest, RelayTunnelController, SplitTunnelController,
+    TunnelPacketForwarder,
 };
 use crate::wintun_ffi::LEYLINE_ADAPTER_NAME;
 use crate::{current_unix_ms, round1};
@@ -29,6 +32,34 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 const KEEPALIVE_TICK: Duration = Duration::from_millis(200);
 const MAX_SAFE_TX_SEQ: u64 = u64::MAX - 1024;
 
+fn encode_redundancy_mode(mode: RedundancyMode) -> u8
+{
+    match mode
+    {
+        RedundancyMode::Adaptive => 0,
+        RedundancyMode::Off => 1,
+        RedundancyMode::CausalFec => 2,
+        RedundancyMode::DualPath => 3,
+    }
+}
+
+fn decode_redundancy_mode(code: u8) -> RedundancyMode
+{
+    match code
+    {
+        1 => RedundancyMode::Off,
+        2 => RedundancyMode::CausalFec,
+        3 => RedundancyMode::DualPath,
+        _ => RedundancyMode::Adaptive,
+    }
+}
+
+struct SharedInboundState
+{
+    replay: ReplayWindow,
+    fec_decoder: CausalFecDecoder,
+}
+
 struct ActiveClientContext
 {
     session_id: u32,
@@ -38,13 +69,23 @@ struct ActiveClientContext
     master_key: MasterKey,
     keys: DirectionalSessionKeys,
     socket: UdpSocket,
+    secondary_socket: Option<UdpSocket>,
     epoch: Instant,
     tx_seq: AtomicU64,
+    outbound_pkt_id: AtomicU64,
+    fec_encoder: Mutex<CausalFecEncoder>,
+    inbound_state: Mutex<SharedInboundState>,
+    redundancy_mode: Arc<AtomicU8>,
+    link_stressed: Arc<AtomicBool>,
     frames_tx: AtomicU64,
     frames_rx: AtomicU64,
     bytes_tx: AtomicU64,
     bytes_rx: AtomicU64,
     replay_drops: AtomicU64,
+    fec_frames_tx: AtomicU64,
+    fec_recoveries: AtomicU64,
+    dual_path_duplicates_tx: AtomicU64,
+    dedup_drops: AtomicU64,
     rtt_us: AtomicU64,
     pong_count: AtomicU64,
     stop_flag: AtomicBool,
@@ -69,7 +110,60 @@ impl ActiveClientContext
         Ok(seq)
     }
 
-    fn send_frame(&self, frame: &TransportFrame) -> Result<(), EngineError>
+    fn alloc_pkt_id(&self) -> Result<u64, EngineError>
+    {
+        let id = self.outbound_pkt_id.fetch_add(1, Ordering::Relaxed);
+        if id >= MAX_SAFE_TX_SEQ
+        {
+            return Err(EngineError::Platform(
+                "Relay packet ID space exhausted; reconnect required".to_string(),
+            ));
+        }
+        Ok(id)
+    }
+
+    fn effective_redundancy(&self) -> ActiveRedundancyState
+    {
+        let mode = decode_redundancy_mode(self.redundancy_mode.load(Ordering::Relaxed));
+        let has_secondary = self.secondary_socket.is_some();
+        match mode
+        {
+            RedundancyMode::Off => ActiveRedundancyState::CleanSinglePath,
+            RedundancyMode::CausalFec => ActiveRedundancyState::CausalFecActive,
+            RedundancyMode::DualPath =>
+            {
+                if has_secondary
+                {
+                    ActiveRedundancyState::DualPathActive
+                }
+                else
+                {
+                    ActiveRedundancyState::CausalFecActive
+                }
+            }
+            RedundancyMode::Adaptive =>
+            {
+                if !self.link_stressed.load(Ordering::Relaxed)
+                {
+                    ActiveRedundancyState::CleanSinglePath
+                }
+                else if has_secondary
+                {
+                    ActiveRedundancyState::DualPathActive
+                }
+                else
+                {
+                    ActiveRedundancyState::CausalFecActive
+                }
+            }
+        }
+    }
+
+    fn send_frame_on_socket(
+        &self,
+        sock: &UdpSocket,
+        frame: &TransportFrame,
+    ) -> Result<(), EngineError>
     {
         let seq = self.alloc_tx_seq()?;
         let wire = encode_transport_frame(
@@ -83,13 +177,66 @@ impl ActiveClientContext
         )
         .map_err(|e| EngineError::Platform(e.to_string()))?;
 
-        self.socket
-            .send(&wire)
+        sock.send(&wire)
             .map_err(|e| EngineError::Platform(format!("Relay UDP send failed: {e}")))?;
 
         self.frames_tx.fetch_add(1, Ordering::Relaxed);
         self.bytes_tx
             .fetch_add(wire.len() as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn send_frame(&self, frame: &TransportFrame) -> Result<(), EngineError>
+    {
+        self.send_frame_on_socket(&self.socket, frame)
+    }
+
+    fn send_outbound_game_packet(&self, packet: &[u8]) -> Result<(), EngineError>
+    {
+        let state = self.effective_redundancy();
+        let pkt_id = self.alloc_pkt_id()?;
+        let request_downstream_fec = state == ActiveRedundancyState::CausalFecActive;
+
+        let seq_frame = TransportFrame::SequencedIpv4
+        {
+            pkt_id,
+            request_downstream_fec,
+            packet: packet.to_vec(),
+        };
+        self.send_frame_on_socket(&self.socket, &seq_frame)?;
+
+        match state
+        {
+            ActiveRedundancyState::CleanSinglePath => {}
+            ActiveRedundancyState::DualPathActive =>
+            {
+                if let Some(ref second) = self.secondary_socket
+                {
+                    if self.send_frame_on_socket(second, &seq_frame).is_ok()
+                    {
+                        self.dual_path_duplicates_tx
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            ActiveRedundancyState::CausalFecActive =>
+            {
+                let maybe_parity = self
+                    .fec_encoder
+                    .lock()
+                    .ok()
+                    .and_then(|mut enc| enc.record_sent_and_maybe_encode(pkt_id, packet));
+                if let Some(parity) = maybe_parity
+                {
+                    if self
+                        .send_frame_on_socket(&self.socket, &TransportFrame::FecParity(parity))
+                        .is_ok()
+                    {
+                        self.fec_frames_tx.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -140,7 +287,7 @@ impl TunnelPacketForwarder for RelayOutboundBridge
         {
             if let Some(ref ctx) = *guard
             {
-                let _ = ctx.send_frame(&TransportFrame::DataIpv4(packet.to_vec()));
+                let _ = ctx.send_outbound_game_packet(packet);
             }
         }
         None
@@ -151,6 +298,7 @@ struct RunningRelayClientSession
 {
     ctx: Arc<ActiveClientContext>,
     rx_worker: Option<JoinHandle<()>>,
+    secondary_rx_worker: Option<JoinHandle<()>>,
     keepalive_worker: Option<JoinHandle<()>>,
     embedded_relay: Option<RunningRelayHandle>,
 }
@@ -165,6 +313,10 @@ impl RunningRelayClientSession
             let _ = handle.join();
         }
         if let Some(handle) = self.rx_worker.take()
+        {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.secondary_rx_worker.take()
         {
             let _ = handle.join();
         }
@@ -192,12 +344,14 @@ struct LastRelayError
     detail: String,
 }
 
-/// Day 6 ChaCha20-Poly1305 encrypted UDP relay client supporting both remote Linux VPS nodes
-/// (with `IP_UNICAST_IF` physical NIC pinning) and a built-in localhost self-test relay.
+/// Day 6/7 ChaCha20-Poly1305 encrypted UDP relay client with adaptive Tetrys Causal FEC
+/// and Dual-Path ECMP socket replication.
 pub struct EncryptedRelayClient
 {
     split_tunnel: Arc<dyn SplitTunnelController>,
     outbound_bridge: Arc<RelayOutboundBridge>,
+    redundancy_mode: Arc<AtomicU8>,
+    link_stressed: Arc<AtomicBool>,
     session: Mutex<Option<RunningRelayClientSession>>,
     last_error: Mutex<Option<LastRelayError>>,
 }
@@ -210,6 +364,10 @@ impl EncryptedRelayClient
         {
             split_tunnel,
             outbound_bridge: Arc::new(RelayOutboundBridge::new()),
+            redundancy_mode: Arc::new(AtomicU8::new(encode_redundancy_mode(
+                RedundancyMode::Adaptive,
+            ))),
+            link_stressed: Arc::new(AtomicBool::new(false)),
             session: Mutex::new(None),
             last_error: Mutex::new(None),
         }
@@ -244,7 +402,7 @@ impl EncryptedRelayClient
     }
 }
 
-fn open_client_relay_socket(relay_addr: SocketAddr) -> Result<UdpSocket, EngineError>
+pub(crate) fn open_client_relay_socket(relay_addr: SocketAddr) -> Result<UdpSocket, EngineError>
 {
     let socket = if relay_addr.ip().is_loopback()
     {
@@ -281,7 +439,7 @@ fn open_client_relay_socket(relay_addr: SocketAddr) -> Result<UdpSocket, EngineE
     Ok(socket)
 }
 
-fn generate_nonzero_session_id() -> Result<u32, EngineError>
+pub(crate) fn generate_nonzero_session_id() -> Result<u32, EngineError>
 {
     let mut bytes = [0u8; 4];
     fill_random(&mut bytes).map_err(|e| EngineError::Platform(e.to_string()))?;
@@ -296,7 +454,7 @@ fn generate_nonzero_session_id() -> Result<u32, EngineError>
     }
 }
 
-fn perform_handshake(
+pub(crate) fn perform_handshake(
     socket: &UdpSocket,
     master_key: &MasterKey,
     profile: StealthProfile,
@@ -368,20 +526,20 @@ fn perform_handshake(
     ))
 }
 
-fn spawn_rx_worker(
+fn spawn_socket_rx_worker(
+    rx_sock: UdpSocket,
     ctx: Arc<ActiveClientContext>,
     split_tunnel: Arc<dyn SplitTunnelController>,
 ) -> JoinHandle<()>
 {
     thread::spawn(move ||
     {
-        let mut replay = ReplayWindow::new();
         let mut buf = [0u8; 2048];
-        let _ = ctx.socket.set_read_timeout(Some(RX_POLL_TIMEOUT));
+        let _ = rx_sock.set_read_timeout(Some(RX_POLL_TIMEOUT));
 
         while !ctx.stop_flag.load(Ordering::Relaxed)
         {
-            match ctx.socket.recv(&mut buf)
+            match rx_sock.recv(&mut buf)
             {
                 Ok(len) =>
                 {
@@ -399,33 +557,85 @@ fn spawn_rx_worker(
                     {
                         continue;
                     }
-                    if !replay.check_and_accept(seq)
+
+                    let mut recovered_packets: Vec<Vec<u8>> = Vec::new();
+                    let mut primary_packet: Option<Vec<u8>> = None;
+
                     {
-                        ctx.replay_drops.fetch_add(1, Ordering::Relaxed);
-                        continue;
+                        let Ok(mut state) = ctx.inbound_state.lock() else
+                        {
+                            continue;
+                        };
+                        if !state.replay.check_and_accept(seq)
+                        {
+                            ctx.replay_drops.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+
+                        ctx.frames_rx.fetch_add(1, Ordering::Relaxed);
+                        ctx.bytes_rx.fetch_add(len as u64, Ordering::Relaxed);
+
+                        match frame
+                        {
+                            TransportFrame::ProbePong(sent_us) =>
+                            {
+                                let now_us = ctx.elapsed_micros();
+                                let rtt_us = now_us.saturating_sub(sent_us).max(1);
+                                ctx.rtt_us.store(rtt_us, Ordering::Relaxed);
+                                ctx.pong_count.fetch_add(1, Ordering::Release);
+                            }
+                            TransportFrame::ProbePing(sent_us) =>
+                            {
+                                drop(state);
+                                let _ = ctx.send_frame(&TransportFrame::ProbePong(sent_us));
+                                continue;
+                            }
+                            TransportFrame::DataIpv4(ip_pkt) =>
+                            {
+                                primary_packet = Some(ip_pkt);
+                            }
+                            TransportFrame::SequencedIpv4
+                            {
+                                pkt_id, packet, ..
+                            } =>
+                            {
+                                let outcome =
+                                    state.fec_decoder.on_sequenced_packet(pkt_id, &packet);
+                                if outcome.accepted_primary
+                                {
+                                    primary_packet = Some(packet);
+                                }
+                                else
+                                {
+                                    ctx.dedup_drops.fetch_add(1, Ordering::Relaxed);
+                                }
+                                for (_id, rec) in outcome.fec_recovered
+                                {
+                                    ctx.fec_recoveries.fetch_add(1, Ordering::Relaxed);
+                                    recovered_packets.push(rec);
+                                }
+                            }
+                            TransportFrame::FecParity(parity) =>
+                            {
+                                for (_id, rec) in state.fec_decoder.on_parity(parity)
+                                {
+                                    ctx.fec_recoveries.fetch_add(1, Ordering::Relaxed);
+                                    recovered_packets.push(rec);
+                                }
+                            }
+                            TransportFrame::Keepalive
+                            | TransportFrame::TargetProbeRequest { .. }
+                            | TransportFrame::TargetProbeResponse { .. } => {}
+                        }
                     }
 
-                    ctx.frames_rx.fetch_add(1, Ordering::Relaxed);
-                    ctx.bytes_rx.fetch_add(len as u64, Ordering::Relaxed);
-
-                    match frame
+                    if let Some(pkt) = primary_packet
                     {
-                        TransportFrame::ProbePong(sent_us) =>
-                        {
-                            let now_us = ctx.elapsed_micros();
-                            let rtt_us = now_us.saturating_sub(sent_us).max(1);
-                            ctx.rtt_us.store(rtt_us, Ordering::Relaxed);
-                            ctx.pong_count.fetch_add(1, Ordering::Release);
-                        }
-                        TransportFrame::ProbePing(sent_us) =>
-                        {
-                            let _ = ctx.send_frame(&TransportFrame::ProbePong(sent_us));
-                        }
-                        TransportFrame::DataIpv4(ip_pkt) =>
-                        {
-                            let _ = split_tunnel.inject_inbound_ip_packet(&ip_pkt);
-                        }
-                        TransportFrame::Keepalive => {}
+                        let _ = split_tunnel.inject_inbound_ip_packet(&pkt);
+                    }
+                    for rec in recovered_packets
+                    {
+                        let _ = split_tunnel.inject_inbound_ip_packet(&rec);
                     }
                 }
                 Err(err)
@@ -480,6 +690,7 @@ impl RelayTunnelController for EncryptedRelayClient
                 {
                     "Remote Linux VPS"
                 };
+                let red_label = ctx.effective_redundancy().label();
                 return RelayTunnelStatus
                 {
                     state: RelayConnectionState::Connected,
@@ -494,7 +705,7 @@ impl RelayTunnelController for EncryptedRelayClient
                     bytes_rx: ctx.bytes_rx.load(Ordering::Relaxed),
                     replay_drops: ctx.replay_drops.load(Ordering::Relaxed),
                     detail: format!(
-                        "{mode_tag} connected ({}) · session {:#010x} · ChaCha20-Poly1305 AEAD active",
+                        "{mode_tag} connected ({}) · session {:#010x} · {red_label}",
                         ctx.stealth_profile.label(),
                         ctx.session_id
                     ),
@@ -639,26 +850,37 @@ impl RelayTunnelController for EncryptedRelayClient
             }
         };
 
-        let (session_id, keys) = match perform_handshake(&socket, &master_key, request.stealth_profile)
-        {
-            Ok(pair) => pair,
-            Err(err) =>
+        let (session_id, keys) =
+            match perform_handshake(&socket, &master_key, request.stealth_profile)
             {
-                if let Some(mut srv) = embedded_relay.take()
+                Ok(pair) => pair,
+                Err(err) =>
                 {
-                    srv.shutdown();
+                    if let Some(mut srv) = embedded_relay.take()
+                    {
+                        srv.shutdown();
+                    }
+                    self.record_error(
+                        Some(relay_addr.to_string()),
+                        request.use_local_test_relay,
+                        request.stealth_profile,
+                        err.to_string(),
+                    );
+                    return Err(err);
                 }
-                self.record_error(
-                    Some(relay_addr.to_string()),
-                    request.use_local_test_relay,
-                    request.stealth_profile,
-                    err.to_string(),
-                );
-                return Err(err);
-            }
-        };
+            };
 
         let _ = socket.set_read_timeout(Some(RX_POLL_TIMEOUT));
+        let rx_primary_clone = socket.try_clone().map_err(|e|
+        {
+            EngineError::Platform(format!("Failed to clone primary relay UDP socket: {e}"))
+        })?;
+
+        // Open a second distinct-5-tuple UDP socket for Dual-Path ECMP link diversity.
+        let secondary_socket = open_client_relay_socket(relay_addr).ok();
+        let secondary_rx_clone = secondary_socket
+            .as_ref()
+            .and_then(|s| s.try_clone().ok());
 
         let ctx = Arc::new(ActiveClientContext
         {
@@ -669,24 +891,49 @@ impl RelayTunnelController for EncryptedRelayClient
             master_key,
             keys,
             socket,
+            secondary_socket,
             epoch: Instant::now(),
             tx_seq: AtomicU64::new(1),
+            outbound_pkt_id: AtomicU64::new(1),
+            fec_encoder: Mutex::new(CausalFecEncoder::default()),
+            inbound_state: Mutex::new(SharedInboundState
+            {
+                replay: ReplayWindow::new(),
+                fec_decoder: CausalFecDecoder::new(),
+            }),
+            redundancy_mode: Arc::clone(&self.redundancy_mode),
+            link_stressed: Arc::clone(&self.link_stressed),
             frames_tx: AtomicU64::new(0),
             frames_rx: AtomicU64::new(0),
             bytes_tx: AtomicU64::new(0),
             bytes_rx: AtomicU64::new(0),
             replay_drops: AtomicU64::new(0),
+            fec_frames_tx: AtomicU64::new(0),
+            fec_recoveries: AtomicU64::new(0),
+            dual_path_duplicates_tx: AtomicU64::new(0),
+            dedup_drops: AtomicU64::new(0),
             rtt_us: AtomicU64::new(0),
             pong_count: AtomicU64::new(0),
             stop_flag: AtomicBool::new(false),
         });
 
-        let rx_worker = spawn_rx_worker(Arc::clone(&ctx), Arc::clone(&self.split_tunnel));
+        let rx_worker = spawn_socket_rx_worker(
+            rx_primary_clone,
+            Arc::clone(&ctx),
+            Arc::clone(&self.split_tunnel),
+        );
+        let secondary_rx_worker = secondary_rx_clone.map(|sec_sock|
+        {
+            spawn_socket_rx_worker(
+                sec_sock,
+                Arc::clone(&ctx),
+                Arc::clone(&self.split_tunnel),
+            )
+        });
         let keepalive_worker = spawn_keepalive_worker(Arc::clone(&ctx));
         self.outbound_bridge.set_context(Some(Arc::clone(&ctx)));
         self.clear_error();
 
-        // Measure initial encrypted RTT right after handshake so the UI shows immediate latency.
         let _ = ctx.send_frame(&TransportFrame::ProbePing(ctx.elapsed_micros()));
         let wait_start = Instant::now();
         while ctx.pong_count.load(Ordering::Acquire) == 0
@@ -699,6 +946,7 @@ impl RelayTunnelController for EncryptedRelayClient
         {
             ctx,
             rx_worker: Some(rx_worker),
+            secondary_rx_worker,
             keepalive_worker: Some(keepalive_worker),
             embedded_relay,
         });
@@ -763,6 +1011,66 @@ impl RelayTunnelController for EncryptedRelayClient
     fn forwarder(&self) -> Arc<dyn TunnelPacketForwarder>
     {
         Arc::clone(&self.outbound_bridge) as Arc<dyn TunnelPacketForwarder>
+    }
+
+    fn set_redundancy_mode(&self, mode: RedundancyMode)
+    {
+        self.redundancy_mode
+            .store(encode_redundancy_mode(mode), Ordering::Relaxed);
+    }
+
+    fn set_link_stressed(&self, stressed: bool)
+    {
+        self.link_stressed.store(stressed, Ordering::Relaxed);
+    }
+
+    fn redundancy_telemetry(&self) -> RedundancyTelemetry
+    {
+        let mode = decode_redundancy_mode(self.redundancy_mode.load(Ordering::Relaxed));
+        if let Ok(guard) = self.session.lock()
+        {
+            if let Some(ref running) = *guard
+            {
+                let ctx = &running.ctx;
+                return RedundancyTelemetry
+                {
+                    mode,
+                    active_state: ctx.effective_redundancy(),
+                    fec_frames_tx: ctx.fec_frames_tx.load(Ordering::Relaxed),
+                    fec_recoveries: ctx.fec_recoveries.load(Ordering::Relaxed),
+                    dual_path_duplicates_tx: ctx.dual_path_duplicates_tx.load(Ordering::Relaxed),
+                    dedup_drops: ctx.dedup_drops.load(Ordering::Relaxed),
+                };
+            }
+        }
+
+        let active_state = match mode
+        {
+            RedundancyMode::Off => ActiveRedundancyState::CleanSinglePath,
+            RedundancyMode::CausalFec => ActiveRedundancyState::CausalFecActive,
+            RedundancyMode::DualPath => ActiveRedundancyState::DualPathActive,
+            RedundancyMode::Adaptive =>
+            {
+                if self.link_stressed.load(Ordering::Relaxed)
+                {
+                    ActiveRedundancyState::DualPathActive
+                }
+                else
+                {
+                    ActiveRedundancyState::CleanSinglePath
+                }
+            }
+        };
+
+        RedundancyTelemetry
+        {
+            mode,
+            active_state,
+            fec_frames_tx: 0,
+            fec_recoveries: 0,
+            dual_path_duplicates_tx: 0,
+            dedup_drops: 0,
+        }
     }
 }
 
@@ -869,7 +1177,8 @@ mod tests
         for profile in [StealthProfile::Standard, StealthProfile::QuicMasque443]
         {
             let mock_tun = Arc::new(CapturingMockSplitTunnel::new());
-            let client = EncryptedRelayClient::new(Arc::clone(&mock_tun) as Arc<dyn SplitTunnelController>);
+            let client =
+                EncryptedRelayClient::new(Arc::clone(&mock_tun) as Arc<dyn SplitTunnelController>);
 
             let snap = client
                 .connect(RelayConnectRequest
@@ -887,23 +1196,35 @@ mod tests
             let probed_rtt = client.probe_rtt().unwrap();
             assert!((0.0..250.0).contains(&probed_rtt));
 
-            // Forward an outbound IPv4 ICMP request through the TunnelPacketForwarder bridge
+            // Test Causal FEC mode emitting parity every 3 packets
+            client.set_redundancy_mode(RedundancyMode::CausalFec);
             let forwarder = client.forwarder();
             let icmp_req = make_icmp_ping_to_self_test_ip();
+            for _ in 0..3
+            {
+                assert!(forwarder.handle_outbound_ip_packet(&icmp_req).is_none());
+            }
+
+            // Test Dual-Path ECMP mode replicating packets without duplicate Wintun delivery
+            client.set_redundancy_mode(RedundancyMode::DualPath);
             assert!(forwarder.handle_outbound_ip_packet(&icmp_req).is_none());
 
-            // Wait briefly for relay to decrypt, synthesize ICMP reply, re-encrypt, and client to inject
-            let deadline = Instant::now() + Duration::from_millis(500);
-            while mock_tun.injected.lock().unwrap().is_empty() && Instant::now() < deadline
+            let deadline = Instant::now() + Duration::from_millis(800);
+            while mock_tun.injected.lock().unwrap().len() < 4 && Instant::now() < deadline
             {
                 thread::sleep(Duration::from_millis(5));
             }
 
             let captured = mock_tun.injected.lock().unwrap();
-            assert_eq!(captured.len(), 1);
-            assert_eq!(captured[0][20], 0); // ICMP Echo Reply
+            assert_eq!(captured.len(), 4);
+            assert_eq!(captured[0][20], 0);
             assert_eq!(&captured[0][12..16], &[198, 18, 0, 254]);
             drop(captured);
+
+            let red = client.redundancy_telemetry();
+            assert_eq!(red.fec_frames_tx, 1);
+            assert_eq!(red.dual_path_duplicates_tx, 1);
+            assert_eq!(client.status().replay_drops, 0);
 
             let disc = client.disconnect().unwrap();
             assert_eq!(disc.state, RelayConnectionState::Disconnected);

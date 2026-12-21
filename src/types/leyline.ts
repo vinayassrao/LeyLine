@@ -201,6 +201,51 @@ export interface RelayTunnelStatus
   updatedAtUnixMs: number;
 }
 
+export type RedundancyMode = "adaptive" | "off" | "causal_fec" | "dual_path";
+
+export type ActiveRedundancyState =
+  | "clean_single_path"
+  | "causal_fec_active"
+  | "dual_path_active";
+
+export interface RelayNodeScore
+{
+  id: string;
+  label: string;
+  endpoint: string;
+  stealthProfile: StealthProfile;
+  isSimulatedLocal: boolean;
+  reachable: boolean;
+  clientToRelayRttMs: number | null;
+  relayToTargetRttMs: number | null;
+  estimatedTotalRttMs: number | null;
+  jitterMs: number | null;
+  lossPct: number;
+  score: number | null;
+  role: string;
+}
+
+export interface RouteOptimizerStatus
+{
+  directRttMs: number | null;
+  directJitterMs: number | null;
+  directLossPct: number;
+  directScore: number | null;
+  recommendedAction: string;
+  estimatedImprovementMs: number | null;
+  redundancyMode: RedundancyMode;
+  activeRedundancy: ActiveRedundancyState;
+  primaryNodeId: string | null;
+  backupNodeId: string | null;
+  fecFramesTx: number;
+  fecRecoveries: number;
+  dualPathDuplicatesTx: number;
+  dedupDrops: number;
+  probing: boolean;
+  lastProbedUnixMs: number | null;
+  nodes: RelayNodeScore[];
+}
+
 export interface ActiveSplitRoute
 {
   destinationIp: string;
@@ -251,4 +296,5 @@ export interface DiagnosticsSnapshot
   dnsBenchmarkRunning: boolean;
   splitTunnel: SplitTunnelStatus;
   relay: RelayTunnelStatus;
+  optimizer: RouteOptimizerStatus;
 }

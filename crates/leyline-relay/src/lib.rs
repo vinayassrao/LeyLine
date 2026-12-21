@@ -6,6 +6,7 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -14,8 +15,9 @@ pub use leyline_protocol::SELF_TEST_VERIFY_IPV4 as SELF_TEST_PING_IPV4;
 use leyline_protocol::{
     build_ipv4_icmp_echo_reply, build_ipv4_udp_packet, decode_client_hello, decode_transport_frame,
     derive_master_key, derive_session_keys, encode_server_hello, encode_transport_frame,
-    fill_random, parse_ipv4_udp_packet, peek_outer_header, MasterKey, OuterPacketHeader,
-    ReplayWindow, TransportFrame, DEFAULT_DEV_PSK, DEFAULT_RELAY_PORT,
+    fill_random, parse_ipv4_udp_packet, peek_outer_header, CausalFecDecoder, CausalFecEncoder,
+    MasterKey, OuterPacketHeader, ReplayWindow, TransportFrame, DEFAULT_DEV_PSK,
+    DEFAULT_RELAY_PORT,
 };
 use leyline_shared::StealthProfile;
 
@@ -24,12 +26,13 @@ use crate::linux_fastpath::{
 };
 pub use crate::session_nat::is_allowed_upstream_target;
 use crate::session_nat::{
-    ensure_bounded_flow, insert_bounded_session, next_tx_seq, prune_expired_sessions_and_flows,
-    FlowKey, SessionEntry,
+    ensure_bounded_flow, insert_bounded_session, measure_second_leg_target_rtt, next_tx_seq,
+    prune_expired_sessions_and_flows, FlowKey, SessionEntry,
 };
 
 const IDLE_POLL_SLEEP: Duration = Duration::from_millis(1);
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(5);
+const PROBE_QUEUE_CAP: usize = 16;
 
 #[derive(Clone)]
 pub struct RelayConfig
@@ -41,6 +44,8 @@ pub struct RelayConfig
     pub flow_timeout: Duration,
     pub enable_gso: bool,
     pub allow_loopback_targets_for_test: bool,
+    pub simulated_client_delay_ms: u16,
+    pub simulated_target_rtt_ms: u16,
 }
 
 impl fmt::Debug for RelayConfig
@@ -58,6 +63,8 @@ impl fmt::Debug for RelayConfig
                 "allow_loopback_targets_for_test",
                 &self.allow_loopback_targets_for_test,
             )
+            .field("simulated_client_delay_ms", &self.simulated_client_delay_ms)
+            .field("simulated_target_rtt_ms", &self.simulated_target_rtt_ms)
             .finish()
     }
 }
@@ -75,6 +82,8 @@ impl Default for RelayConfig
             flow_timeout: Duration::from_secs(60),
             enable_gso: true,
             allow_loopback_targets_for_test: false,
+            simulated_client_delay_ms: 0,
+            simulated_target_rtt_ms: 0,
         }
     }
 }
@@ -86,6 +95,8 @@ pub struct RelayTelemetry
     pub auth_failures: AtomicU64,
     pub replay_drops: AtomicU64,
     pub ssrf_drops: AtomicU64,
+    pub fec_recoveries: AtomicU64,
+    pub dedup_drops: AtomicU64,
     pub frames_in: AtomicU64,
     pub frames_out: AtomicU64,
     pub active_sessions: AtomicU64,
@@ -98,6 +109,8 @@ pub struct RelayTelemetrySnapshot
     pub auth_failures: u64,
     pub replay_drops: u64,
     pub ssrf_drops: u64,
+    pub fec_recoveries: u64,
+    pub dedup_drops: u64,
     pub frames_in: u64,
     pub frames_out: u64,
     pub active_sessions: u64,
@@ -113,6 +126,8 @@ impl RelayTelemetry
             auth_failures: self.auth_failures.load(Ordering::Relaxed),
             replay_drops: self.replay_drops.load(Ordering::Relaxed),
             ssrf_drops: self.ssrf_drops.load(Ordering::Relaxed),
+            fec_recoveries: self.fec_recoveries.load(Ordering::Relaxed),
+            dedup_drops: self.dedup_drops.load(Ordering::Relaxed),
             frames_in: self.frames_in.load(Ordering::Relaxed),
             frames_out: self.frames_out.load(Ordering::Relaxed),
             active_sessions: self.active_sessions.load(Ordering::Relaxed),
@@ -120,8 +135,23 @@ impl RelayTelemetry
     }
 }
 
+struct TargetProbeJob
+{
+    session_id: u32,
+    probe_id: u32,
+    target_ip: Ipv4Addr,
+    target_port: u16,
+}
+
+struct TargetProbeDone
+{
+    session_id: u32,
+    probe_id: u32,
+    rtt_us: Option<u32>,
+}
+
 /// Handle to a running background `leyline-relay` server (used both by the standalone Linux VPS
-/// binary and by Leyline's local self-test mode on Windows).
+/// binary and by Leyline's local self-test / multi-node mesh modes on Windows).
 pub struct RunningRelayHandle
 {
     local_addr: SocketAddr,
@@ -193,6 +223,36 @@ fn bind_configured_relay(config: &RelayConfig) -> Result<BoundRelaySocket, Strin
     })
 }
 
+fn spawn_target_probe_worker(
+    allow_loopback_for_test: bool,
+    simulated_target_rtt_ms: u16,
+) -> (SyncSender<TargetProbeJob>, Receiver<TargetProbeDone>, JoinHandle<()>)
+{
+    let (job_tx, job_rx) = mpsc::sync_channel::<TargetProbeJob>(PROBE_QUEUE_CAP);
+    let (done_tx, done_rx) = mpsc::sync_channel::<TargetProbeDone>(PROBE_QUEUE_CAP * 2);
+
+    let handle = thread::spawn(move ||
+    {
+        while let Ok(job) = job_rx.recv()
+        {
+            let rtt_us = measure_second_leg_target_rtt(
+                job.target_ip,
+                job.target_port,
+                allow_loopback_for_test,
+                simulated_target_rtt_ms,
+            );
+            let _ = done_tx.try_send(TargetProbeDone
+            {
+                session_id: job.session_id,
+                probe_id: job.probe_id,
+                rtt_us,
+            });
+        }
+    });
+
+    (job_tx, done_rx, handle)
+}
+
 /// Spawns an authenticated ChaCha20-Poly1305 UDP relay server on `config.bind_addr`.
 pub fn spawn_relay_server(config: RelayConfig) -> Result<RunningRelayHandle, String>
 {
@@ -242,6 +302,96 @@ pub fn run_relay_blocking(
     Ok(())
 }
 
+fn queue_session_frame(
+    frame: &TransportFrame,
+    master_key: &MasterKey,
+    profile: StealthProfile,
+    session: &mut SessionEntry,
+    tx_batch: &mut Vec<WireDatagram>,
+)
+{
+    if let Some(seq) = next_tx_seq(&mut session.tx_seq)
+    {
+        if let Ok(wire) = encode_transport_frame(
+            master_key,
+            &session.keys.tx_key,
+            &session.keys.quic_dcid,
+            profile,
+            session.session_id,
+            seq,
+            frame,
+        )
+        {
+            tx_batch.push(WireDatagram
+            {
+                addr: session.client_addr,
+                data: wire,
+            });
+        }
+    }
+}
+
+fn queue_downstream_ipv4_for_client(
+    ip_pkt: Vec<u8>,
+    master_key: &MasterKey,
+    profile: StealthProfile,
+    session: &mut SessionEntry,
+    tx_batch: &mut Vec<WireDatagram>,
+)
+{
+    if !session.uses_sequenced_frames
+    {
+        queue_session_frame(
+            &TransportFrame::DataIpv4(ip_pkt),
+            master_key,
+            profile,
+            session,
+            tx_batch,
+        );
+        return;
+    }
+
+    let Some(pkt_id) = next_tx_seq(&mut session.downstream_pkt_id) else
+    {
+        return;
+    };
+
+    let maybe_parity = if session.downstream_fec_enabled
+    {
+        session
+            .fec_encoder
+            .record_sent_and_maybe_encode(pkt_id, &ip_pkt)
+    }
+    else
+    {
+        None
+    };
+
+    queue_session_frame(
+        &TransportFrame::SequencedIpv4
+        {
+            pkt_id,
+            request_downstream_fec: false,
+            packet: ip_pkt,
+        },
+        master_key,
+        profile,
+        session,
+        tx_batch,
+    );
+
+    if let Some(parity) = maybe_parity
+    {
+        queue_session_frame(
+            &TransportFrame::FecParity(parity),
+            master_key,
+            profile,
+            session,
+            tx_batch,
+        );
+    }
+}
+
 fn run_event_loop(
     socket: UdpSocket,
     master_key: MasterKey,
@@ -250,6 +400,10 @@ fn run_event_loop(
     stop_flag: Arc<AtomicBool>,
 )
 {
+    let (probe_tx, probe_rx, probe_worker) = spawn_target_probe_worker(
+        config.allow_loopback_targets_for_test,
+        config.simulated_target_rtt_ms,
+    );
     let mut sessions: HashMap<u32, SessionEntry> = HashMap::new();
     let mut rx_batch: Vec<WireDatagram> = Vec::with_capacity(32);
     let mut tx_batch: Vec<WireDatagram> = Vec::with_capacity(32);
@@ -266,6 +420,12 @@ fn run_event_loop(
             if count > 0
             {
                 did_work = true;
+                if config.simulated_client_delay_ms > 0
+                {
+                    thread::sleep(Duration::from_millis(u64::from(
+                        config.simulated_client_delay_ms,
+                    )));
+                }
                 let now = Instant::now();
                 for dgram in &rx_batch
                 {
@@ -274,6 +434,7 @@ fn run_event_loop(
                         &master_key,
                         &config,
                         &telemetry,
+                        &probe_tx,
                         &mut sessions,
                         &mut tx_batch,
                         now,
@@ -282,10 +443,31 @@ fn run_event_loop(
             }
         }
 
-        // Poll active upstream UDP sockets for replies returning from game servers.
+        while let Ok(done) = probe_rx.try_recv()
+        {
+            did_work = true;
+            if let Some(session) = sessions.get_mut(&done.session_id)
+            {
+                let frame = TransportFrame::TargetProbeResponse
+                {
+                    probe_id: done.probe_id,
+                    reachable: done.rtt_us.is_some(),
+                    rtt_us: done.rtt_us.unwrap_or(0),
+                };
+                queue_session_frame(
+                    &frame,
+                    &master_key,
+                    config.stealth_profile,
+                    session,
+                    &mut tx_batch,
+                );
+            }
+        }
+
         let now = Instant::now();
         for session in sessions.values_mut()
         {
+            let mut downstream_ip_packets: Vec<Vec<u8>> = Vec::new();
             for flow in session.flows.values_mut()
             {
                 let expected_remote = SocketAddr::V4(SocketAddrV4::new(
@@ -314,25 +496,7 @@ fn run_event_loop(
                                 &upstream_buf[..len],
                             )
                             {
-                                if let Some(seq) = next_tx_seq(&mut session.tx_seq)
-                                {
-                                    if let Ok(wire) = encode_transport_frame(
-                                        &master_key,
-                                        &session.keys.tx_key,
-                                        &session.keys.quic_dcid,
-                                        config.stealth_profile,
-                                        session.session_id,
-                                        seq,
-                                        &TransportFrame::DataIpv4(ip_pkt),
-                                    )
-                                    {
-                                        tx_batch.push(WireDatagram
-                                        {
-                                            addr: session.client_addr,
-                                            data: wire,
-                                        });
-                                    }
-                                }
+                                downstream_ip_packets.push(ip_pkt);
                             }
                         }
                         Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
@@ -340,6 +504,17 @@ fn run_event_loop(
                         Err(_) => break,
                     }
                 }
+            }
+
+            for ip_pkt in downstream_ip_packets
+            {
+                queue_downstream_ipv4_for_client(
+                    ip_pkt,
+                    &master_key,
+                    config.stealth_profile,
+                    session,
+                    &mut tx_batch,
+                );
             }
         }
 
@@ -370,13 +545,18 @@ fn run_event_loop(
             thread::sleep(IDLE_POLL_SLEEP);
         }
     }
+
+    drop(probe_tx);
+    let _ = probe_worker.join();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_inbound_wire_datagram(
     dgram: &WireDatagram,
     master_key: &MasterKey,
     config: &RelayConfig,
     telemetry: &RelayTelemetry,
+    probe_tx: &SyncSender<TargetProbeJob>,
     sessions: &mut HashMap<u32, SessionEntry>,
     tx_batch: &mut Vec<WireDatagram>,
     now: Instant,
@@ -405,7 +585,6 @@ fn handle_inbound_wire_datagram(
                 return;
             }
 
-            // Idempotent retransmission handling if the client's first ServerHello was lost.
             if let Some(existing) = sessions.get_mut(&session_id)
             {
                 if existing.client_nonce == client_nonce
@@ -457,7 +636,12 @@ fn handle_inbound_wire_datagram(
                     server_nonce,
                     keys,
                     replay: ReplayWindow::new(),
+                    fec_decoder: CausalFecDecoder::new(),
+                    fec_encoder: CausalFecEncoder::default(),
+                    uses_sequenced_frames: false,
+                    downstream_fec_enabled: false,
                     tx_seq: 1,
+                    downstream_pkt_id: 1,
                     last_seen: now,
                     flows: HashMap::new(),
                 },
@@ -499,36 +683,30 @@ fn handle_inbound_wire_datagram(
             }
 
             telemetry.frames_in.fetch_add(1, Ordering::Relaxed);
-            session.client_addr = dgram.addr;
             session.last_seen = now;
 
             match frame
             {
-                TransportFrame::Keepalive | TransportFrame::ProbePong(_) => {}
+                TransportFrame::Keepalive
+                | TransportFrame::ProbePong(_)
+                | TransportFrame::TargetProbeResponse { .. } =>
+                {
+                    session.client_addr = dgram.addr;
+                }
                 TransportFrame::ProbePing(sent_ts_us) =>
                 {
-                    if let Some(out_seq) = next_tx_seq(&mut session.tx_seq)
-                    {
-                        if let Ok(wire) = encode_transport_frame(
-                            master_key,
-                            &session.keys.tx_key,
-                            &session.keys.quic_dcid,
-                            config.stealth_profile,
-                            session.session_id,
-                            out_seq,
-                            &TransportFrame::ProbePong(sent_ts_us),
-                        )
-                        {
-                            tx_batch.push(WireDatagram
-                            {
-                                addr: session.client_addr,
-                                data: wire,
-                            });
-                        }
-                    }
+                    session.client_addr = dgram.addr;
+                    queue_session_frame(
+                        &TransportFrame::ProbePong(sent_ts_us),
+                        master_key,
+                        config.stealth_profile,
+                        session,
+                        tx_batch,
+                    );
                 }
                 TransportFrame::DataIpv4(ip_pkt) =>
                 {
+                    session.client_addr = dgram.addr;
                     handle_decrypted_ipv4_packet(
                         &ip_pkt,
                         master_key,
@@ -538,6 +716,101 @@ fn handle_inbound_wire_datagram(
                         tx_batch,
                         now,
                     );
+                }
+                TransportFrame::SequencedIpv4
+                {
+                    pkt_id,
+                    request_downstream_fec,
+                    packet,
+                } =>
+                {
+                    session.uses_sequenced_frames = true;
+                    session.downstream_fec_enabled = request_downstream_fec;
+                    let outcome = session.fec_decoder.on_sequenced_packet(pkt_id, &packet);
+                    if !outcome.accepted_primary
+                    {
+                        telemetry.dedup_drops.fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                    // Route downstream replies over whichever Dual-Path socket won the arrival race.
+                    session.client_addr = dgram.addr;
+                    handle_decrypted_ipv4_packet(
+                        &packet,
+                        master_key,
+                        config,
+                        telemetry,
+                        session,
+                        tx_batch,
+                        now,
+                    );
+                    for (_rec_id, rec_pkt) in outcome.fec_recovered
+                    {
+                        telemetry.fec_recoveries.fetch_add(1, Ordering::Relaxed);
+                        handle_decrypted_ipv4_packet(
+                            &rec_pkt,
+                            master_key,
+                            config,
+                            telemetry,
+                            session,
+                            tx_batch,
+                            now,
+                        );
+                    }
+                }
+                TransportFrame::FecParity(parity) =>
+                {
+                    session.uses_sequenced_frames = true;
+                    let recovered = session.fec_decoder.on_parity(parity);
+                    for (_rec_id, rec_pkt) in recovered
+                    {
+                        telemetry.fec_recoveries.fetch_add(1, Ordering::Relaxed);
+                        handle_decrypted_ipv4_packet(
+                            &rec_pkt,
+                            master_key,
+                            config,
+                            telemetry,
+                            session,
+                            tx_batch,
+                            now,
+                        );
+                    }
+                }
+                TransportFrame::TargetProbeRequest
+                {
+                    probe_id,
+                    target_ip,
+                    target_port,
+                } =>
+                {
+                    session.client_addr = dgram.addr;
+                    if target_ip != SELF_TEST_PING_IPV4
+                        && !is_allowed_upstream_target(
+                            target_ip,
+                            config.allow_loopback_targets_for_test,
+                        )
+                    {
+                        telemetry.ssrf_drops.fetch_add(1, Ordering::Relaxed);
+                        queue_session_frame(
+                            &TransportFrame::TargetProbeResponse
+                            {
+                                probe_id,
+                                reachable: false,
+                                rtt_us: 0,
+                            },
+                            master_key,
+                            config.stealth_profile,
+                            session,
+                            tx_batch,
+                        );
+                        return;
+                    }
+                    let _ = probe_tx.try_send(TargetProbeJob
+                    {
+                        session_id: session.session_id,
+                        probe_id,
+                        target_ip,
+                        target_port,
+                    });
                 }
             }
         }
@@ -562,25 +835,13 @@ fn handle_decrypted_ipv4_packet(
         {
             if let Some(icmp_reply) = build_ipv4_icmp_echo_reply(ip_pkt)
             {
-                if let Some(out_seq) = next_tx_seq(&mut session.tx_seq)
-                {
-                    if let Ok(wire) = encode_transport_frame(
-                        master_key,
-                        &session.keys.tx_key,
-                        &session.keys.quic_dcid,
-                        config.stealth_profile,
-                        session.session_id,
-                        out_seq,
-                        &TransportFrame::DataIpv4(icmp_reply),
-                    )
-                    {
-                        tx_batch.push(WireDatagram
-                        {
-                            addr: session.client_addr,
-                            data: wire,
-                        });
-                    }
-                }
+                queue_downstream_ipv4_for_client(
+                    icmp_reply,
+                    master_key,
+                    config.stealth_profile,
+                    session,
+                    tx_batch,
+                );
             }
             return;
         }
@@ -819,5 +1080,205 @@ mod tests
         }
 
         let _ = game_worker.join();
+    }
+
+    #[test]
+    fn relay_recovers_dropped_packet_via_causal_fec_deduplicates_dual_path_and_probes_second_leg()
+    {
+        let mock_game_srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let game_srv_addr = mock_game_srv.local_addr().unwrap();
+        mock_game_srv
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+
+        let game_worker = thread::spawn(move ||
+        {
+            let mut received = Vec::new();
+            let mut buf = [0u8; 512];
+            while received.len() < 3
+            {
+                if let Ok((n, _)) = mock_game_srv.recv_from(&mut buf)
+                {
+                    received.push(buf[..n].to_vec());
+                }
+                else
+                {
+                    break;
+                }
+            }
+            received
+        });
+
+        let psk = "day7-fec-dedup-probe-secret";
+        let mut relay = spawn_relay_server(RelayConfig
+        {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            psk: psk.to_string(),
+            stealth_profile: StealthProfile::QuicMasque443,
+            allow_loopback_targets_for_test: true,
+            simulated_target_rtt_ms: 19,
+            ..RelayConfig::default()
+        })
+        .unwrap();
+
+        let sock_path_a = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sock_path_b = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock_path_a
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let master = derive_master_key(psk).unwrap();
+        let sid = 0xD700_0001u32;
+        let c_nonce = [0x33u8; 16];
+        let ch = encode_client_hello(&master, StealthProfile::QuicMasque443, sid, &c_nonce).unwrap();
+        sock_path_a.send_to(&ch, relay.local_addr()).unwrap();
+
+        let mut rx_buf = [0u8; 2048];
+        let (sh_len, _) = sock_path_a.recv_from(&mut rx_buf).unwrap();
+        let (_, s_nonce) =
+            decode_server_hello(&rx_buf[..sh_len], &master, StealthProfile::QuicMasque443).unwrap();
+        let c_keys = derive_session_keys(&master, sid, &c_nonce, &s_nonce, true);
+
+        let mut enc = CausalFecEncoder::new(3, 3);
+        let p1 = build_ipv4_udp_packet(
+            Ipv4Addr::new(10, 66, 66, 2),
+            Ipv4Addr::LOCALHOST,
+            50111,
+            game_srv_addr.port(),
+            46 << 2,
+            b"frame-1",
+        )
+        .unwrap();
+        let p2 = build_ipv4_udp_packet(
+            Ipv4Addr::new(10, 66, 66, 2),
+            Ipv4Addr::LOCALHOST,
+            50111,
+            game_srv_addr.port(),
+            46 << 2,
+            b"frame-2-dropped-on-wifi",
+        )
+        .unwrap();
+        let p3 = build_ipv4_udp_packet(
+            Ipv4Addr::new(10, 66, 66, 2),
+            Ipv4Addr::LOCALHOST,
+            50111,
+            game_srv_addr.port(),
+            46 << 2,
+            b"frame-3",
+        )
+        .unwrap();
+
+        assert!(enc.record_sent_and_maybe_encode(1, &p1).is_none());
+        assert!(enc.record_sent_and_maybe_encode(2, &p2).is_none());
+        let parity_123 = enc.record_sent_and_maybe_encode(3, &p3).unwrap();
+
+        // Send pkt_id=1 on Path A AND duplicate pkt_id=1 on Path B (different Wire seq, same pkt_id=1)
+        let w1_a = encode_transport_frame(
+            &master,
+            &c_keys.tx_key,
+            &c_keys.quic_dcid,
+            StealthProfile::QuicMasque443,
+            sid,
+            1,
+            &TransportFrame::SequencedIpv4
+            {
+                pkt_id: 1,
+                request_downstream_fec: true,
+                packet: p1.clone(),
+            },
+        )
+        .unwrap();
+        let w1_b = encode_transport_frame(
+            &master,
+            &c_keys.tx_key,
+            &c_keys.quic_dcid,
+            StealthProfile::QuicMasque443,
+            sid,
+            2,
+            &TransportFrame::SequencedIpv4
+            {
+                pkt_id: 1,
+                request_downstream_fec: true,
+                packet: p1,
+            },
+        )
+        .unwrap();
+        sock_path_a.send_to(&w1_a, relay.local_addr()).unwrap();
+        sock_path_b.send_to(&w1_b, relay.local_addr()).unwrap();
+
+        // Drop pkt_id=2 intentionally and send pkt_id=3 plus FecParity([1..=3]).
+        let w3 = encode_transport_frame(
+            &master,
+            &c_keys.tx_key,
+            &c_keys.quic_dcid,
+            StealthProfile::QuicMasque443,
+            sid,
+            3,
+            &TransportFrame::SequencedIpv4
+            {
+                pkt_id: 3,
+                request_downstream_fec: true,
+                packet: p3,
+            },
+        )
+        .unwrap();
+        let wp = encode_transport_frame(
+            &master,
+            &c_keys.tx_key,
+            &c_keys.quic_dcid,
+            StealthProfile::QuicMasque443,
+            sid,
+            4,
+            &TransportFrame::FecParity(parity_123),
+        )
+        .unwrap();
+        sock_path_a.send_to(&w3, relay.local_addr()).unwrap();
+        sock_path_a.send_to(&wp, relay.local_addr()).unwrap();
+
+        let game_payloads = game_worker.join().unwrap();
+        assert_eq!(game_payloads.len(), 3);
+        assert!(game_payloads.contains(&b"frame-1".to_vec()));
+        assert!(game_payloads.contains(&b"frame-2-dropped-on-wifi".to_vec()));
+        assert!(game_payloads.contains(&b"frame-3".to_vec()));
+
+        // Test encrypted second-leg TargetProbeRequest -> TargetProbeResponse
+        let probe_req = encode_transport_frame(
+            &master,
+            &c_keys.tx_key,
+            &c_keys.quic_dcid,
+            StealthProfile::QuicMasque443,
+            sid,
+            5,
+            &TransportFrame::TargetProbeRequest
+            {
+                probe_id: 88,
+                target_ip: SELF_TEST_PING_IPV4,
+                target_port: 22101,
+            },
+        )
+        .unwrap();
+        sock_path_a.send_to(&probe_req, relay.local_addr()).unwrap();
+        let (pr_len, _) = sock_path_a.recv_from(&mut rx_buf).unwrap();
+        let (_, _, pr_frame) = decode_transport_frame(
+            &rx_buf[..pr_len],
+            &master,
+            &c_keys.rx_key,
+            StealthProfile::QuicMasque443,
+        )
+        .unwrap();
+        assert_eq!(
+            pr_frame,
+            TransportFrame::TargetProbeResponse
+            {
+                probe_id: 88,
+                reachable: true,
+                rtt_us: 19_000,
+            }
+        );
+
+        let stats = relay.telemetry();
+        assert_eq!(stats.dedup_drops, 1);
+        assert_eq!(stats.fec_recoveries, 1);
+        relay.shutdown();
     }
 }

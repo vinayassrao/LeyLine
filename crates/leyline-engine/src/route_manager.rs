@@ -5,7 +5,7 @@ use leyline_shared::ActiveSplitRoute;
 use crate::error::EngineError;
 
 /// Clamped Layer-3 MTU leaving safe headroom for IPv6 NAT64 + outer UDP + AEAD + causal FEC headers.
-pub const DEFAULT_TUNNEL_MTU: u32 = 1340;
+pub use leyline_protocol::DEFAULT_TUNNEL_MTU;
 /// Explicit low interface metric (`5`) so `LeylineTun` `/32` routes beat Windows `464XLAT` (`CLAT`).
 pub const DEFAULT_TUNNEL_METRIC: u32 = 5;
 pub const DEFAULT_TUNNEL_IPV4: Ipv4Addr = Ipv4Addr::new(10, 66, 66, 2);
@@ -365,7 +365,7 @@ pub fn inspect_physical_egress(_exclude_adapter_name: &str) -> PhysicalEgressIns
     }
 }
 
-/// Configures the Wintun adapter's IPv4 address (`10.66.66.2/24`), clamped MTU (`1340`),
+/// Configures the Wintun adapter's IPv4 address (`10.66.66.2/24`), clamped MTU (`1320`),
 /// and low interface metric (`5`) so `/32` routes take precedence over `464XLAT` (`WinCLAT`).
 #[cfg(windows)]
 pub fn configure_wintun_interface(

@@ -87,4 +87,18 @@ fn main()
         relay_status.detail
     );
     let _ = coord.disconnect_relay_tunnel();
+
+    let seeded = coord
+        .seed_simulated_relay_mesh()
+        .expect("should seed simulated 3-node mesh");
+    sleep(Duration::from_millis(450));
+    let opt_snap = coord.tick().optimizer;
+    println!(
+        "[smoke] optimizer_nodes={} primary={:?} backup={:?} action=\"{}\"",
+        seeded.len(),
+        opt_snap.primary_node_id,
+        opt_snap.backup_node_id,
+        opt_snap.recommended_action
+    );
+    coord.shutdown_all();
 }
