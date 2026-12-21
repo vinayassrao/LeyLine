@@ -12,6 +12,7 @@ pub mod route_manager;
 pub mod route_optimizer;
 pub mod server_locator;
 pub mod split_tunnel;
+pub mod state_journal;
 pub mod tcp_inspector;
 pub mod traceroute;
 pub mod traits;
@@ -57,6 +58,11 @@ pub use route_manager::{
 pub use route_optimizer::{compute_route_score, MultiNodeRouteOptimizer};
 pub use server_locator::ServerLocator;
 pub use split_tunnel::WindowsSplitTunnelController;
+pub use state_journal::{
+    clear_state_journal, default_state_journal_path, read_state_journal,
+    recover_stale_network_state, run_headless_cleanup, write_state_journal_atomic,
+    PersistedRecoveryState,
+};
 pub use tcp_inspector::WindowsTcpInspector;
 pub use traceroute::{build_traceroute_report, IcmpRouteTracer};
 pub use traits::{

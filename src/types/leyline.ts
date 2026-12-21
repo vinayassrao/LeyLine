@@ -285,6 +285,34 @@ export interface SplitTunnelStatus
   updatedAtUnixMs: number;
 }
 
+export type AutoBoostState =
+  | "off"
+  | "waiting_for_game"
+  | "boosting"
+  | "exit_debouncing"
+  | "fail_open";
+
+export interface AutoBoostStatus
+{
+  enabled: boolean;
+  state: AutoBoostState;
+  activeBoostIp: string | null;
+  directBaselineRttMs: number | null;
+  tunneledRttMs: number | null;
+  pingDeltaMs: number | null;
+  exitDebounceRemainingSecs: number | null;
+  routeSwaps: number;
+  failOpenCount: number;
+  detail: string;
+  updatedAtUnixMs: number;
+}
+
+export interface ResetNetworkResult
+{
+  snapshot: DiagnosticsSnapshot;
+  message: string;
+}
+
 export interface DiagnosticsSnapshot
 {
   locator: ServerLocatorSnapshot;
@@ -297,4 +325,5 @@ export interface DiagnosticsSnapshot
   splitTunnel: SplitTunnelStatus;
   relay: RelayTunnelStatus;
   optimizer: RouteOptimizerStatus;
+  autoBoost: AutoBoostStatus;
 }

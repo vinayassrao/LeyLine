@@ -115,6 +115,19 @@ pub enum ProbeStrategy
 pub trait LatencyProber: Send + Sync
 {
     fn probe(&self, target: IpAddr, timeout_ms: u32, strategy: ProbeStrategy) -> ProbeOutcome;
+
+    /// Measures direct baseline RTT pinned to a specific physical NIC (`IP_UNICAST_IF`) so
+    /// Direct vs. Tunneled comparisons remain live while a `/32` tunnel route is active.
+    fn probe_direct_pinned(
+        &self,
+        target: IpAddr,
+        timeout_ms: u32,
+        port: u16,
+        _physical_if_index: Option<u32>,
+    ) -> ProbeOutcome
+    {
+        self.probe(target, timeout_ms, ProbeStrategy::TcpOnly { port })
+    }
 }
 
 /// Abstraction for executing a hop-by-hop route trace (DIP/ISP).

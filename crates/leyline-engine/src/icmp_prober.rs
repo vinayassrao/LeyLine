@@ -53,6 +53,201 @@ impl LatencyProber for WindowsIcmpProber
             }
         }
     }
+
+    fn probe_direct_pinned(
+        &self,
+        target: IpAddr,
+        timeout_ms: u32,
+        port: u16,
+        physical_if_index: Option<u32>,
+    ) -> ProbeOutcome
+    {
+        if let Some(if_idx) = physical_if_index
+        {
+            return tcp_connect_probe_pinned(target, port, timeout_ms, if_idx);
+        }
+        tcp_connect_probe(target, port, timeout_ms)
+    }
+}
+
+fn tcp_connect_probe_pinned(
+    target: IpAddr,
+    port: u16,
+    timeout_ms: u32,
+    physical_if_index: u32,
+) -> ProbeOutcome
+{
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Networking::WinSock::{
+            closesocket, connect, ioctlsocket, select, setsockopt, socket, AF_INET, AF_INET6,
+            FD_SET, FIONBIO, INVALID_SOCKET, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP,
+            IPV6_UNICAST_IF, IP_UNICAST_IF, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCK_STREAM,
+            TIMEVAL, WSAECONNREFUSED, WSAGetLastError, WSAEWOULDBLOCK,
+        };
+
+        // Fallback to standard connect on loopback targets where physical NIC pinning does not apply.
+        if target.is_loopback() || physical_if_index == 0
+        {
+            return tcp_connect_probe(target, port, timeout_ms);
+        }
+
+        let is_v6 = target.is_ipv6();
+        let family = if is_v6
+        {
+            AF_INET6
+        }
+        else
+        {
+            AF_INET
+        };
+        let raw_sock = unsafe { socket(i32::from(family), SOCK_STREAM, IPPROTO_TCP) };
+        if raw_sock == INVALID_SOCKET
+        {
+            return tcp_connect_probe(target, port, timeout_ms);
+        }
+
+        let (level, optname, optval_u32) = if is_v6
+        {
+            (IPPROTO_IPV6, IPV6_UNICAST_IF, physical_if_index)
+        }
+        else
+        {
+            (IPPROTO_IP, IP_UNICAST_IF, physical_if_index.to_be())
+        };
+        let pin_rc = unsafe
+        {
+            setsockopt(
+                raw_sock,
+                level,
+                optname,
+                (&raw const optval_u32).cast::<u8>(),
+                std::mem::size_of::<u32>() as i32,
+            )
+        };
+        if pin_rc != 0
+        {
+            unsafe { closesocket(raw_sock) };
+            return tcp_connect_probe(target, port, timeout_ms);
+        }
+
+        let mut nonblocking: u32 = 1;
+        unsafe
+        {
+            let _ = ioctlsocket(raw_sock, FIONBIO, &mut nonblocking);
+        }
+
+        let start = Instant::now();
+        let connect_rc = match target
+        {
+            IpAddr::V4(v4) =>
+            {
+                let mut sin: SOCKADDR_IN = unsafe { std::mem::zeroed() };
+                sin.sin_family = AF_INET;
+                sin.sin_port = port.to_be();
+                sin.sin_addr.S_un.S_addr = u32::from_ne_bytes(v4.octets());
+                unsafe
+                {
+                    connect(
+                        raw_sock,
+                        (&raw const sin).cast::<SOCKADDR>(),
+                        std::mem::size_of::<SOCKADDR_IN>() as i32,
+                    )
+                }
+            }
+            IpAddr::V6(v6) =>
+            {
+                let mut sin6: SOCKADDR_IN6 = unsafe { std::mem::zeroed() };
+                sin6.sin6_family = AF_INET6;
+                sin6.sin6_port = port.to_be();
+                sin6.sin6_addr.u.Byte = v6.octets();
+                unsafe
+                {
+                    connect(
+                        raw_sock,
+                        (&raw const sin6).cast::<SOCKADDR>(),
+                        std::mem::size_of::<SOCKADDR_IN6>() as i32,
+                    )
+                }
+            }
+        };
+
+        let outcome = if connect_rc == 0
+        {
+            let rtt_ms = round1(start.elapsed().as_secs_f64() * 1000.0);
+            ProbeOutcome::Reached
+            {
+                responder: target,
+                rtt_ms: rtt_ms.max(0.1),
+                method: ProbeMethod::TcpConnect,
+            }
+        }
+        else
+        {
+            let err = unsafe { WSAGetLastError() };
+            if err == WSAECONNREFUSED
+            {
+                let rtt_ms = round1(start.elapsed().as_secs_f64() * 1000.0);
+                ProbeOutcome::Reached
+                {
+                    responder: target,
+                    rtt_ms: rtt_ms.max(0.1),
+                    method: ProbeMethod::TcpConnect,
+                }
+            }
+            else if err == WSAEWOULDBLOCK
+            {
+                let mut write_set: FD_SET = unsafe { std::mem::zeroed() };
+                write_set.fd_count = 1;
+                write_set.fd_array[0] = raw_sock;
+                let mut except_set: FD_SET = unsafe { std::mem::zeroed() };
+                except_set.fd_count = 1;
+                except_set.fd_array[0] = raw_sock;
+                let tv = TIMEVAL
+                {
+                    tv_sec: (timeout_ms / 1000) as i32,
+                    tv_usec: ((timeout_ms % 1000) * 1000) as i32,
+                };
+                let sel_rc = unsafe
+                {
+                    select(
+                        0,
+                        std::ptr::null_mut(),
+                        &mut write_set,
+                        &mut except_set,
+                        &tv,
+                    )
+                };
+                if sel_rc > 0
+                {
+                    let rtt_ms = round1(start.elapsed().as_secs_f64() * 1000.0);
+                    ProbeOutcome::Reached
+                    {
+                        responder: target,
+                        rtt_ms: rtt_ms.max(0.1),
+                        method: ProbeMethod::TcpConnect,
+                    }
+                }
+                else
+                {
+                    ProbeOutcome::TimedOut
+                }
+            }
+            else
+            {
+                ProbeOutcome::TimedOut
+            }
+        };
+
+        unsafe { closesocket(raw_sock) };
+        outcome
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = physical_if_index;
+        tcp_connect_probe(target, port, timeout_ms)
+    }
 }
 
 fn tcp_connect_probe(target: IpAddr, port: u16, timeout_ms: u32) -> ProbeOutcome

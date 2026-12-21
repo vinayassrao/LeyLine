@@ -3,7 +3,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use leyline_engine::{
-    flush_windows_dns_cache, DiagnosticsCoordinator, RelayConnectRequest, DEFAULT_GAMING_DSCP,
+    flush_windows_dns_cache, run_headless_cleanup, DiagnosticsCoordinator, RelayConnectRequest,
+    DEFAULT_GAMING_DSCP,
 };
 use leyline_shared::{
     DiagnosticsSnapshot, RedundancyMode, ServerHealthStatus, SplitTunnelMode, StealthProfile,
@@ -369,6 +370,40 @@ fn connect_best_relay_node(
 }
 
 #[tauri::command]
+fn set_auto_boost_enabled(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<DiagnosticsSnapshot, String>
+{
+    let mut guard = state
+        .coordinator
+        .lock()
+        .map_err(|_| "Failed to acquire diagnostics coordinator lock".to_string())?;
+    guard.set_auto_boost_enabled(enabled);
+    Ok(guard.tick())
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ResetNetworkResult
+{
+    snapshot: DiagnosticsSnapshot,
+    message: String,
+}
+
+#[tauri::command]
+fn reset_network_state(state: State<'_, AppState>) -> Result<ResetNetworkResult, String>
+{
+    let mut guard = state
+        .coordinator
+        .lock()
+        .map_err(|_| "Failed to acquire diagnostics coordinator lock".to_string())?;
+    let message = guard.reset_network_state();
+    let snapshot = guard.tick();
+    Ok(ResetNetworkResult { snapshot, message })
+}
+
+#[tauri::command]
 fn minimize_to_tray(app: AppHandle) -> Result<(), String>
 {
     if let Some(window) = app.get_webview_window("main")
@@ -391,16 +426,70 @@ fn show_main_window(app: &AppHandle)
 fn setup_tray(app: &AppHandle) -> tauri::Result<()>
 {
     let open_item = MenuItem::with_id(app, "open", "Open Leyline", true, None::<&str>)?;
+    let auto_boost_item = MenuItem::with_id(
+        app,
+        "toggle_auto_boost",
+        "Auto-Boost: Off (Click to Arm)",
+        true,
+        None::<&str>,
+    )?;
+    let reset_item = MenuItem::with_id(
+        app,
+        "reset_network",
+        "Reset Network (Clear Routes & QoS)",
+        true,
+        None::<&str>,
+    )?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit Leyline", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open_item, &quit_item])?;
+    let menu = Menu::with_items(
+        app,
+        &[&open_item, &auto_boost_item, &reset_item, &quit_item],
+    )?;
 
+    let auto_boost_item_for_menu = auto_boost_item.clone();
     let mut builder = TrayIconBuilder::with_id("leyline-tray")
         .menu(&menu)
         .tooltip("Leyline — Scanning for Genshin Impact")
         .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| match event.id.as_ref()
+        .on_menu_event(move |app, event| match event.id.as_ref()
         {
             "open" => show_main_window(app),
+            "toggle_auto_boost" =>
+            {
+                if let Some(state) = app.try_state::<AppState>()
+                {
+                    if let Ok(mut guard) = state.coordinator.lock()
+                    {
+                        let next_enabled = !guard.auto_boost_enabled();
+                        guard.set_auto_boost_enabled(next_enabled);
+                        let label = if next_enabled
+                        {
+                            "Auto-Boost: Armed (Click to Disarm)"
+                        }
+                        else
+                        {
+                            "Auto-Boost: Off (Click to Arm)"
+                        };
+                        let _ = auto_boost_item_for_menu.set_text(label);
+                        let snapshot = guard.tick();
+                        let _ = app.emit(DIAGNOSTICS_EVENT, &snapshot);
+                    }
+                }
+            }
+            "reset_network" =>
+            {
+                if let Some(state) = app.try_state::<AppState>()
+                {
+                    if let Ok(mut guard) = state.coordinator.lock()
+                    {
+                        let _ = guard.reset_network_state();
+                        let _ = auto_boost_item_for_menu
+                            .set_text("Auto-Boost: Off (Click to Arm)");
+                        let snapshot = guard.tick();
+                        let _ = app.emit(DIAGNOSTICS_EVENT, &snapshot);
+                    }
+                }
+            }
             "quit" =>
             {
                 if let Some(state) = app.try_state::<AppState>()
@@ -504,10 +593,17 @@ fn spawn_diagnostics_loop(app: AppHandle, coordinator: Arc<Mutex<DiagnosticsCoor
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run()
 {
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info|
+    {
+        let _ = run_headless_cleanup();
+        prev_hook(info);
+    }));
+
     let coordinator = Arc::new(Mutex::new(DiagnosticsCoordinator::windows_default()));
     let coordinator_for_thread = Arc::clone(&coordinator);
 
-    tauri::Builder::default()
+    let app = match tauri::Builder::default()
         .manage(AppState { coordinator })
         .setup(move |app|
         {
@@ -544,21 +640,31 @@ pub fn run()
             seed_simulated_relay_mesh,
             probe_relay_nodes,
             connect_best_relay_node,
+            set_auto_boost_enabled,
+            reset_network_state,
             minimize_to_tray
         ])
         .build(tauri::generate_context!())
-        .expect("error while building Leyline desktop application")
-        .run(|app_handle, event|
+    {
+        Ok(app) => app,
+        Err(err) =>
         {
-            if matches!(event, tauri::RunEvent::Exit)
+            eprintln!("error while building Leyline desktop application: {err}");
+            std::process::exit(1);
+        }
+    };
+
+    app.run(|app_handle, event|
+    {
+        if matches!(event, tauri::RunEvent::Exit)
+        {
+            if let Some(state) = app_handle.try_state::<AppState>()
             {
-                if let Some(state) = app_handle.try_state::<AppState>()
+                if let Ok(guard) = state.coordinator.lock()
                 {
-                    if let Ok(guard) = state.coordinator.lock()
-                    {
-                        guard.shutdown_all();
-                    }
+                    guard.shutdown_all();
                 }
             }
-        });
+        }
+    });
 }

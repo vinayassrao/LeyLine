@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use leyline_shared::{
-    DiagnosticsSnapshot, DiscoveredEndpoint, DnsBenchmarkReport, GenshinRegion, ProbeMethod,
-    QosPolicyStatus, RedundancyMode, RelayConnectionState, RelayNodeSpec, RelayTunnelStatus,
-    ServerLocatorSnapshot, SplitTunnelMode, SplitTunnelStatus, StealthProfile, TracerouteReport,
-    TransportProtocol,
+    AutoBoostState, AutoBoostStatus, DiagnosticsSnapshot, DiscoveredEndpoint, DnsBenchmarkReport,
+    GenshinRegion, ProbeMethod, QosPolicyStatus, RedundancyMode, RelayConnectionState,
+    RelayNodeSpec, RelayTunnelStatus, ServerLocatorSnapshot, SplitTunnelMode, SplitTunnelStatus,
+    StealthProfile, TracerouteReport, TransportProtocol,
 };
 
 use crate::current_unix_ms;
@@ -32,6 +33,7 @@ use crate::windows_qos::WindowsQosManager;
 const PING_TIMEOUT_MS: u32 = 1500;
 const DEFAULT_TRACE_MAX_HOPS: u8 = 24;
 const DIRECT_TIMEOUT_FALLBACK_THRESHOLD: usize = 3;
+const AUTO_BOOST_EXIT_DEBOUNCE: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Default)]
 struct TraceWorkerState
@@ -106,6 +108,13 @@ pub struct DiagnosticsCoordinator
     last_auto_traced_ip: Option<IpAddr>,
     edge_fallback: Option<FallbackProbe>,
     consecutive_direct_timeouts: usize,
+    auto_boost_enabled: bool,
+    auto_boost_state: AutoBoostState,
+    auto_boost_active_ip: Option<IpAddr>,
+    game_absent_since: Option<Instant>,
+    auto_boost_route_swaps: u64,
+    auto_boost_fail_opens: u64,
+    auto_boost_detail: String,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -144,6 +153,13 @@ impl DiagnosticsCoordinator
             last_auto_traced_ip: None,
             edge_fallback: None,
             consecutive_direct_timeouts: 0,
+            auto_boost_enabled: false,
+            auto_boost_state: AutoBoostState::Off,
+            auto_boost_active_ip: None,
+            game_absent_since: None,
+            auto_boost_route_swaps: 0,
+            auto_boost_fail_opens: 0,
+            auto_boost_detail: "Auto-Boost is off — enable from Overview or the System Tray to auto-boost Genshin Impact on launch.".to_string(),
         }
     }
 
@@ -371,6 +387,183 @@ impl DiagnosticsCoordinator
         self.optimizer.shutdown();
     }
 
+    /// Enables or disables Day 8 Auto-Boost tray automation.
+    pub fn set_auto_boost_enabled(&mut self, enabled: bool)
+    {
+        self.auto_boost_enabled = enabled;
+        self.game_absent_since = None;
+        if enabled
+        {
+            self.auto_boost_state = AutoBoostState::WaitingForGame;
+            self.auto_boost_detail =
+                "Auto-Boost armed — will apply DSCP 46, pick best relay, and attach /32 route on game launch."
+                    .to_string();
+        }
+        else
+        {
+            if self.auto_boost_active_ip.is_some()
+            {
+                let _ = self.disconnect_relay_tunnel();
+                self.auto_boost_active_ip = None;
+            }
+            self.auto_boost_state = AutoBoostState::Off;
+            self.auto_boost_detail =
+                "Auto-Boost is off — enable from Overview or the System Tray to auto-boost Genshin Impact on launch."
+                    .to_string();
+        }
+    }
+
+    pub fn auto_boost_enabled(&self) -> bool
+    {
+        self.auto_boost_enabled
+    }
+
+    /// One-click emergency reset clearing `/32` routes, `LeylineTun`, QoS policies, relay, and journal.
+    pub fn reset_network_state(&mut self) -> String
+    {
+        self.auto_boost_enabled = false;
+        self.auto_boost_state = AutoBoostState::Off;
+        self.auto_boost_active_ip = None;
+        self.game_absent_since = None;
+        self.shutdown_all();
+        let msg = crate::state_journal::run_headless_cleanup();
+        self.qos_status = self.qos.inspect_status();
+        self.auto_boost_detail = msg.clone();
+        msg
+    }
+
+    fn step_auto_boost(
+        &mut self,
+        game_detected: bool,
+        candidate_ip: Option<IpAddr>,
+        relay_snap: &RelayTunnelStatus,
+        split_snap: &SplitTunnelStatus,
+    )
+    {
+        if !self.auto_boost_enabled
+        {
+            return;
+        }
+
+        if !game_detected
+        {
+            if matches!(
+                self.auto_boost_state,
+                AutoBoostState::Boosting | AutoBoostState::ExitDebouncing
+            )
+            {
+                let started = *self.game_absent_since.get_or_insert_with(Instant::now);
+                let elapsed = started.elapsed();
+                if elapsed >= AUTO_BOOST_EXIT_DEBOUNCE
+                {
+                    let _ = self.disconnect_relay_tunnel();
+                    self.auto_boost_active_ip = None;
+                    self.game_absent_since = None;
+                    self.auto_boost_state = AutoBoostState::WaitingForGame;
+                    self.auto_boost_detail =
+                        "Game closed — rolled back /32 route and disconnected relay cleanly."
+                            .to_string();
+                }
+                else
+                {
+                    let rem = AUTO_BOOST_EXIT_DEBOUNCE
+                        .saturating_sub(elapsed)
+                        .as_secs()
+                        .max(1);
+                    self.auto_boost_state = AutoBoostState::ExitDebouncing;
+                    self.auto_boost_detail = format!(
+                        "Game process exited — keeping route for {rem}s debounce before rollback."
+                    );
+                }
+            }
+            else
+            {
+                self.game_absent_since = None;
+                self.auto_boost_state = AutoBoostState::WaitingForGame;
+            }
+            return;
+        }
+
+        self.game_absent_since = None;
+
+        // Fail-open guard: if an active auto-boost relay drops into Error, release the /32 route immediately.
+        if self.auto_boost_state == AutoBoostState::Boosting
+            && relay_snap.state == RelayConnectionState::Error
+        {
+            let _ = self.disconnect_relay_tunnel();
+            self.auto_boost_active_ip = None;
+            self.auto_boost_fail_opens = self.auto_boost_fail_opens.saturating_add(1);
+            self.auto_boost_state = AutoBoostState::FailOpen;
+            self.auto_boost_detail =
+                "Relay stopped responding — failed open directly to ISP to prevent game disconnect."
+                    .to_string();
+            return;
+        }
+
+        let Some(target_ip) = candidate_ip.filter(|ip| ip.is_ipv4()) else
+        {
+            return;
+        };
+
+        // Atomic /32 route swap when Genshin transitions game server IPs mid-session (Co-Op/Teapot).
+        if self.auto_boost_state == AutoBoostState::Boosting
+            && self.auto_boost_active_ip != Some(target_ip)
+            && relay_snap.state == RelayConnectionState::Connected
+            && split_snap.is_elevated
+        {
+            if self
+                .enable_split_tunnel(Some(target_ip), SplitTunnelMode::EncryptedRelay)
+                .is_ok()
+            {
+                self.auto_boost_active_ip = Some(target_ip);
+                self.auto_boost_route_swaps = self.auto_boost_route_swaps.saturating_add(1);
+                self.auto_boost_detail = format!(
+                    "Swapped /32 route atomically to new game server {target_ip}/32."
+                );
+            }
+            return;
+        }
+
+        if matches!(
+            self.auto_boost_state,
+            AutoBoostState::WaitingForGame | AutoBoostState::ExitDebouncing
+        )
+        {
+            if !self.qos_status.enabled && self.qos_status.is_elevated
+            {
+                if let Ok(next_qos) = self.qos.apply_policy(crate::windows_qos::DEFAULT_GAMING_DSCP)
+                {
+                    self.qos_status = next_qos;
+                }
+            }
+
+            if relay_snap.state == RelayConnectionState::Connected && split_snap.is_elevated
+            {
+                if self
+                    .enable_split_tunnel(Some(target_ip), SplitTunnelMode::EncryptedRelay)
+                    .is_ok()
+                {
+                    self.auto_boost_active_ip = Some(target_ip);
+                    self.auto_boost_state = AutoBoostState::Boosting;
+                    self.auto_boost_detail = format!(
+                        "Auto-Boost active on {target_ip}/32 via connected relay."
+                    );
+                }
+            }
+            else if split_snap.is_elevated
+                && self
+                    .connect_best_relay_node(true, Some(target_ip))
+                    .is_ok()
+            {
+                self.auto_boost_active_ip = Some(target_ip);
+                self.auto_boost_state = AutoBoostState::Boosting;
+                self.auto_boost_detail = format!(
+                    "Auto-Boost connected best relay and routed {target_ip}/32."
+                );
+            }
+        }
+    }
+
     /// Updates the anti-packet-loss redundancy mode (`Adaptive`, `Off`, `CausalFec`, `DualPath`).
     pub fn set_redundancy_mode(&self, mode: RedundancyMode)
     {
@@ -579,11 +772,24 @@ impl DiagnosticsCoordinator
         let probe_target = self.resolve_effective_target(primary_target.clone());
         self.tracker.sync_target(probe_target.clone());
 
+        let split_pre = self.split_tunnel.status(self.last_candidate_game_ip);
         if let Some(ref target_info) = probe_target
         {
-            let outcome = self
-                .prober
-                .probe(target_info.ip, PING_TIMEOUT_MS, target_info.strategy);
+            // When a Wintun /32 tunnel is active, probe Direct baseline pinned to the physical NIC.
+            let outcome = if split_pre.active
+            {
+                self.prober.probe_direct_pinned(
+                    target_info.ip,
+                    PING_TIMEOUT_MS,
+                    self.last_candidate_game_port.max(443),
+                    split_pre.egress_guard.physical_if_index,
+                )
+            }
+            else
+            {
+                self.prober
+                    .probe(target_info.ip, PING_TIMEOUT_MS, target_info.strategy)
+            };
             let now_ms = current_unix_ms();
             let sample = match outcome
             {
@@ -653,8 +859,56 @@ impl DiagnosticsCoordinator
         let (traceroute, traceroute_running) =
             self.read_trace_for_target(primary_target.as_ref().or(probe_target.as_ref()));
         let (dns_benchmark, dns_benchmark_running) = self.read_dns_state();
-        let split_tunnel = self.split_tunnel.status(self.last_candidate_game_ip);
-        let relay = self.relay.status();
+        let mut split_tunnel = self.split_tunnel.status(self.last_candidate_game_ip);
+        let mut relay = self.relay.status();
+
+        self.step_auto_boost(
+            locator_snapshot.radar.detected,
+            self.last_candidate_game_ip,
+            &relay,
+            &split_tunnel,
+        );
+        if self.auto_boost_enabled
+        {
+            split_tunnel = self.split_tunnel.status(self.last_candidate_game_ip);
+            relay = self.relay.status();
+        }
+
+        let direct_baseline_rtt = latency.avg_rtt_ms.or(latency.current_rtt_ms);
+        let tunneled_rtt = if relay.state == RelayConnectionState::Connected
+        {
+            relay.relay_rtt_ms
+        }
+        else
+        {
+            None
+        };
+        let ping_delta_ms = match (direct_baseline_rtt, tunneled_rtt)
+        {
+            (Some(d), Some(t)) => Some(crate::round1(d - t)),
+            _ => None,
+        };
+        let exit_debounce_remaining_secs = self.game_absent_since.map(|started|
+        {
+            AUTO_BOOST_EXIT_DEBOUNCE
+                .saturating_sub(started.elapsed())
+                .as_secs()
+                .max(1)
+        });
+        let auto_boost = AutoBoostStatus
+        {
+            enabled: self.auto_boost_enabled,
+            state: self.auto_boost_state,
+            active_boost_ip: self.auto_boost_active_ip.map(|ip| ip.to_string()),
+            direct_baseline_rtt_ms: direct_baseline_rtt,
+            tunneled_rtt_ms: tunneled_rtt,
+            ping_delta_ms,
+            exit_debounce_remaining_secs,
+            route_swaps: self.auto_boost_route_swaps,
+            fail_open_count: self.auto_boost_fail_opens,
+            detail: self.auto_boost_detail.clone(),
+            updated_at_unix_ms: current_unix_ms(),
+        };
 
         DiagnosticsSnapshot
         {
@@ -668,6 +922,7 @@ impl DiagnosticsCoordinator
             split_tunnel,
             relay,
             optimizer,
+            auto_boost,
         }
     }
 
@@ -1613,5 +1868,161 @@ mod tests
         let rel_disc = coord.disconnect_relay_tunnel().unwrap();
         assert_eq!(rel_disc.state, RelayConnectionState::Disconnected);
         assert!(!coord.tick().split_tunnel.active);
+    }
+
+    struct DynamicRadar
+    {
+        proc_info: Arc<Mutex<Option<GameProcessInfo>>>,
+    }
+    impl ProcessScanner for DynamicRadar
+    {
+        fn scan(&mut self) -> RadarSnapshot
+        {
+            let proc_opt = self.proc_info.lock().unwrap().clone();
+            RadarSnapshot
+            {
+                detected: proc_opt.is_some(),
+                launcher_running: false,
+                primary: proc_opt.clone(),
+                processes: proc_opt.into_iter().collect(),
+                scanned_at_unix_ms: 1_700_000_000_000,
+                engine_version: "0.1.0".to_string(),
+                is_elevated: true,
+            }
+        }
+    }
+
+    struct DynamicUdp
+    {
+        ip: Arc<Mutex<Option<IpAddr>>>,
+    }
+    impl UdpFlowTracker for DynamicUdp
+    {
+        fn status(&self) -> UdpCaptureStatus
+        {
+            UdpCaptureStatus
+            {
+                mode: CaptureModeStatus::Active,
+                detail: "dynamic mock".to_string(),
+            }
+        }
+        fn active_flows_for_pid(&self, pid: u32, _now: u64) -> Vec<RawUdpFlow>
+        {
+            match *self.ip.lock().unwrap()
+            {
+                Some(ip) if pid == 4242 => vec![genshin_udp_flow(ip)],
+                _ => vec![],
+            }
+        }
+    }
+
+    struct FaultableRelay
+    {
+        state: Arc<Mutex<RelayConnectionState>>,
+    }
+    impl RelayTunnelController for FaultableRelay
+    {
+        fn status(&self) -> RelayTunnelStatus
+        {
+            let st = *self.state.lock().unwrap();
+            RelayTunnelStatus
+            {
+                state: st,
+                endpoint: Some("127.0.0.1:51820".to_string()),
+                using_local_test_relay: true,
+                stealth_profile: StealthProfile::QuicMasque443,
+                session_id: Some(77),
+                relay_rtt_ms: if st == RelayConnectionState::Connected
+                {
+                    Some(12.0)
+                }
+                else
+                {
+                    None
+                },
+                frames_tx: 10,
+                frames_rx: 10,
+                bytes_tx: 1000,
+                bytes_rx: 1000,
+                replay_drops: 0,
+                detail: "faultable mock".to_string(),
+                updated_at_unix_ms: 1_700_000_000_000,
+            }
+        }
+
+        fn connect(&self, _request: RelayConnectRequest) -> Result<RelayTunnelStatus, EngineError>
+        {
+            *self.state.lock().unwrap() = RelayConnectionState::Connected;
+            Ok(self.status())
+        }
+
+        fn disconnect(&self) -> Result<RelayTunnelStatus, EngineError>
+        {
+            *self.state.lock().unwrap() = RelayConnectionState::Disconnected;
+            Ok(self.status())
+        }
+
+        fn probe_rtt(&self) -> Result<f64, EngineError>
+        {
+            Ok(12.0)
+        }
+
+        fn forwarder(&self) -> Arc<dyn crate::traits::TunnelPacketForwarder>
+        {
+            Arc::new(crate::ip_packet::NullInspectForwarder)
+        }
+    }
+
+    #[test]
+    fn auto_boost_handles_launch_route_swap_fail_open_and_exit_debounce()
+    {
+        let proc_slot = Arc::new(Mutex::new(Some(genshin_proc())));
+        let ip_slot = Arc::new(Mutex::new(Some(IpAddr::V4(Ipv4Addr::new(47, 91, 10, 50)))));
+        let relay_state = Arc::new(Mutex::new(RelayConnectionState::Connected));
+
+        let locator = ServerLocator::new(
+            Box::new(DynamicRadar { proc_info: Arc::clone(&proc_slot) }),
+            Box::new(MockTcp(vec![])),
+            Box::new(DynamicUdp { ip: Arc::clone(&ip_slot) }),
+            Box::new(DefaultEndpointClassifier::offline()),
+        );
+        let mut coord = DiagnosticsCoordinator::new(
+            locator,
+            Arc::new(FixedProber(42.0)),
+            Arc::new(FixedTracer),
+            Arc::new(MockQosController { elevated: true }),
+            Arc::new(MockDnsBenchmarker),
+            Arc::new(MockSplitTunnel::default()),
+            Arc::new(FaultableRelay { state: Arc::clone(&relay_state) }),
+            Arc::new(MultiNodeRouteOptimizer::new()),
+        );
+
+        coord.set_auto_boost_enabled(true);
+        let snap1 = coord.tick();
+        assert_eq!(snap1.auto_boost.state, AutoBoostState::Boosting);
+        assert_eq!(snap1.auto_boost.active_boost_ip.as_deref(), Some("47.91.10.50"));
+        assert!(snap1.qos.enabled);
+        assert_eq!(snap1.auto_boost.ping_delta_ms, Some(30.0));
+
+        *ip_slot.lock().unwrap() = Some(IpAddr::V4(Ipv4Addr::new(47, 91, 20, 60)));
+        let snap2 = coord.tick();
+        assert_eq!(snap2.auto_boost.state, AutoBoostState::Boosting);
+        assert_eq!(snap2.auto_boost.active_boost_ip.as_deref(), Some("47.91.20.60"));
+        assert_eq!(snap2.auto_boost.route_swaps, 1);
+
+        *proc_slot.lock().unwrap() = None;
+        let snap3 = coord.tick();
+        assert_eq!(snap3.auto_boost.state, AutoBoostState::ExitDebouncing);
+        assert!(snap3.auto_boost.exit_debounce_remaining_secs.is_some());
+
+        *proc_slot.lock().unwrap() = Some(genshin_proc());
+        let snap4 = coord.tick();
+        assert_eq!(snap4.auto_boost.state, AutoBoostState::Boosting);
+
+        *relay_state.lock().unwrap() = RelayConnectionState::Error;
+        let snap5 = coord.tick();
+        assert_eq!(snap5.auto_boost.state, AutoBoostState::FailOpen);
+        assert_eq!(snap5.auto_boost.fail_open_count, 1);
+        assert!(!snap5.split_tunnel.active);
     }
 }

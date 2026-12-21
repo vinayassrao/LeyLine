@@ -1,0 +1,46 @@
+Leyline — Proprietary Commercial End-User License Agreement (EULA)
+Copyright (c) 2026 Leyline Authors. All Rights Reserved.
+
+1. GRANT OF LICENSE
+Subject to compliance with this Agreement and any applicable subscription or
+purchase terms, the Licensor grants you a limited, non-exclusive,
+non-transferable, revocable license to install and use the compiled Leyline
+software ("Software") on Windows devices that you own or control solely for
+personal or authorized commercial network diagnostics and route optimization.
+
+2. RESTRICTIONS
+Except as expressly permitted by applicable law or written agreement with the
+Licensor, you may not:
+  (a) redistribute, resell, sublicense, lease, rent, or publicly host the
+      Software or relay binaries;
+  (b) reverse engineer, decompile, disassemble, or attempt to derive source
+      code from compiled binaries;
+  (c) remove, obscure, or alter any copyright, trademark, or third-party
+      license notices (including WINTUN_LICENSE.txt and THIRD_PARTY_NOTICES.txt);
+  (d) use the Software for unlawful traffic interception, unauthorized access,
+      denial of service, or any activity prohibited by game publisher Terms of
+      Service.
+
+3. THIRD-PARTY COMPONENTS
+The Software bundles and depends on third-party open-source and prebuilt binary
+components, including WireGuard LLC's signed Wintun driver (wintun.dll). Those
+components remain governed by their respective licenses as reproduced in
+THIRD_PARTY_NOTICES.txt and WINTUN_LICENSE.txt.
+
+4. INTELLECTUAL PROPERTY
+All title, ownership rights, and intellectual property rights in and to the
+Software (excluding third-party components) remain solely with the Licensor.
+
+5. DISCLAIMER OF WARRANTIES
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE, AND NON-INFRINGEMENT.
+
+6. LIMITATION OF LIABILITY
+IN NO EVENT SHALL THE LICENSOR BE LIABLE FOR ANY INDIRECT, INCIDENTAL, SPECIAL,
+CONSEQUENTIAL, OR PUNITIVE DAMAGES, OR ANY LOSS OF DATA, PROFITS, OR GAME
+ACCOUNT ACCESS ARISING OUT OF OR RELATED TO USE OF THE SOFTWARE.
+
+7. TERMINATION
+This Agreement terminates automatically upon breach of its terms. Upon
+termination, you must cease using and uninstall all copies of the Software.

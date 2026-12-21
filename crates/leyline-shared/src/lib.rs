@@ -258,7 +258,7 @@ pub struct TracerouteReport
     pub hops: Vec<TracerouteHop>,
 }
 
-/// Combined Day 7 snapshot pushed to the desktop UI and system tray.
+/// Combined Day 8 snapshot pushed to the desktop UI and system tray.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DiagnosticsSnapshot
@@ -273,6 +273,52 @@ pub struct DiagnosticsSnapshot
     pub split_tunnel: SplitTunnelStatus,
     pub relay: RelayTunnelStatus,
     pub optimizer: RouteOptimizerStatus,
+    pub auto_boost: AutoBoostStatus,
+}
+
+/// Lifecycle state for Day 8 Auto-Boost tray automation.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoBoostState
+{
+    Off,
+    WaitingForGame,
+    Boosting,
+    ExitDebouncing,
+    FailOpen,
+}
+
+impl AutoBoostState
+{
+    pub const fn label(self) -> &'static str
+    {
+        match self
+        {
+            Self::Off => "Off",
+            Self::WaitingForGame => "Armed · Waiting for Game",
+            Self::Boosting => "Auto-Boosting Active",
+            Self::ExitDebouncing => "Game Closed · Debouncing Exit",
+            Self::FailOpen => "Fail-Open (Direct ISP)",
+        }
+    }
+}
+
+/// Live telemetry for Day 8 Auto-Boost mode, exit debounce, route swap, and fail-open guard.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoBoostStatus
+{
+    pub enabled: bool,
+    pub state: AutoBoostState,
+    pub active_boost_ip: Option<String>,
+    pub direct_baseline_rtt_ms: Option<f64>,
+    pub tunneled_rtt_ms: Option<f64>,
+    pub ping_delta_ms: Option<f64>,
+    pub exit_debounce_remaining_secs: Option<u64>,
+    pub route_swaps: u64,
+    pub fail_open_count: u64,
+    pub detail: String,
+    pub updated_at_unix_ms: u64,
 }
 
 /// User-selected anti-packet-loss redundancy policy for Day 7 encrypted relay traffic.

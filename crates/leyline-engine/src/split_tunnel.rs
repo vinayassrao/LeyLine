@@ -60,6 +60,15 @@ impl ActiveTunnelInstance
             let _ = remove_host_split_route(&route);
         }
 
+        let journal_path = crate::state_journal::default_state_journal_path();
+        let mut journal = crate::state_journal::read_state_journal(&journal_path);
+        if !journal.active_routes.is_empty()
+        {
+            journal.active_routes.clear();
+            journal.updated_at_unix_ms = current_unix_ms();
+            let _ = crate::state_journal::write_state_journal_atomic(&journal_path, &journal);
+        }
+
         if let Some(handle) = self.worker.take()
         {
             let _ = handle.join();
@@ -180,14 +189,10 @@ impl WindowsSplitTunnelController
 {
     pub fn new() -> Self
     {
-        #[cfg(windows)]
-        if is_process_elevated()
-        {
-            if let Ok(lib) = WintunLibrary::load()
-            {
-                lib.sweep_stale_adapter(LEYLINE_ADAPTER_NAME);
-            }
-        }
+        // Delete any persisted /32 routes before sweeping a stale LeylineTun adapter.
+        let _ = crate::state_journal::recover_stale_network_state(
+            &crate::state_journal::default_state_journal_path(),
+        );
 
         Self
         {
@@ -386,6 +391,28 @@ impl SplitTunnelController for WindowsSplitTunnelController
                 DEFAULT_TUNNEL_METRIC,
             )?;
 
+            let planned_route = ActiveSplitRoute
+            {
+                destination_ip: target_ip.to_string(),
+                prefix_len: if target_ip.is_ipv6()
+                {
+                    128
+                }
+                else
+                {
+                    32
+                },
+                interface_luid: adapter.luid(),
+                interface_index: if_index,
+                metric: DEFAULT_TUNNEL_METRIC,
+            };
+            // Persist the planned /32 route atomically before calling CreateIpForwardEntry2.
+            let journal_path = crate::state_journal::default_state_journal_path();
+            let mut journal = crate::state_journal::read_state_journal(&journal_path);
+            journal.active_routes = vec![planned_route];
+            journal.updated_at_unix_ms = current_unix_ms();
+            let _ = crate::state_journal::write_state_journal_atomic(&journal_path, &journal);
+
             let route = match add_host_split_route(
                 adapter.luid(),
                 if_index,
@@ -396,6 +423,10 @@ impl SplitTunnelController for WindowsSplitTunnelController
                 Ok(r) => r,
                 Err(err) =>
                 {
+                    journal.active_routes.clear();
+                    journal.updated_at_unix_ms = current_unix_ms();
+                    let _ =
+                        crate::state_journal::write_state_journal_atomic(&journal_path, &journal);
                     drop(session);
                     drop(adapter);
                     return Err(err);

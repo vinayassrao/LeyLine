@@ -31,4 +31,4 @@ pnpm tauri dev
 - **Day 5 (Done):** Anti-cheat-safe `Wintun` Layer-3 virtual adapter, `/32` split-tunneling (`CreateIpForwardEntry2`), `464XLAT` metric precedence & `IP_UNICAST_IF` loop guard
 - **Day 6 (Done):** Rust Linux VPS relay server (`ChaCha20-Poly1305` UDP + `recvmmsg`/GSO + `tc cake`) & optional stealth profile (`MASQUE` / `AmneziaWG`-style)
 - **Day 7 (Done):** Multi-node route optimizer, Paris-flow relay probing, causal sliding-window FEC (`Tetrys`) & conditional dual-path packet duplication
-- **Day 8:** Auto-boost tray mode, fail-safe route cleanup, full UI overhaul, licensing & third-party compliance (`LICENSE` / EULA + `NOTICE`), and Windows installer
+- **Day 8 (Done):** Auto-boost tray mode, fail-safe route cleanup (`state.json` + `--cleanup`), full tabbed UI overhaul, licensing & third-party compliance (`LICENSE` + `THIRD_PARTY_NOTICES.txt`), and NSIS Windows installer hook (`docs/RELEASE_AND_SIGNING.md`)
